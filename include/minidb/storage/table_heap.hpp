@@ -53,6 +53,9 @@ public:
     /// Посчитать живые кортежи без копирования данных.
     [[nodiscard]] Result<std::uint64_t> count_rows() const;
 
+    /// Собрать номера всех страниц таблицы (для DROP TABLE).
+    [[nodiscard]] Result<std::vector<std::uint32_t>> page_ids() const;
+
     /// Первая страница цепочки.
     [[nodiscard]] std::uint32_t first_page_id() const noexcept { return first_page_id_; }
 

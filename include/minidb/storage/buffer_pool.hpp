@@ -38,6 +38,9 @@ public:
     /// Записать все грязные страницы.
     [[nodiscard]] Status flush_all();
 
+    /// Убрать страницу из кэша и вернуть её в free list.
+    [[nodiscard]] Status delete_page(std::uint32_t page_id);
+
     /// Размер пула в страницах.
     [[nodiscard]] std::size_t pool_size() const noexcept { return frames_.size(); }
 

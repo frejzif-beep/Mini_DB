@@ -170,6 +170,26 @@ Status BufferPoolManager::flush_all() {
     return Status::success();
 }
 
+/// Убрать страницу из кэша и вернуть её в free list.
+Status BufferPoolManager::delete_page(std::uint32_t page_id) {
+    if (std::size_t* index = find_frame(page_id)) {
+        Frame& frame = frames_[*index];
+        if (frame.pin_count > 0) {
+            return Status::error(StatusCode::BufferPoolFull,
+                                 std::format("страница {} закреплена и не может быть удалена",
+                                             page_id));
+        }
+        page_table_.erase(page_id);
+        frame.valid = false;
+        frame.dirty = false;
+        frame.pin_count = 0;
+        frame.referenced = false;
+        frame.page_id = kInvalidPageId;
+        frame.page.zero();
+    }
+    return disk_.free_page(page_id);
+}
+
 /// Сколько грязных страниц.
 std::size_t BufferPoolManager::dirty_pages() const noexcept {
     std::size_t count = 0;

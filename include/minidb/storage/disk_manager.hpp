@@ -52,6 +52,12 @@ public:
     /// Задать корневую страницу каталога.
     [[nodiscard]] Status set_catalog_root_page_id(std::uint32_t page_id);
 
+    /// Вернуть страницу в список свободных (для повторного использования).
+    [[nodiscard]] Status free_page(std::uint32_t page_id);
+
+    /// Голова списка свободных страниц.
+    [[nodiscard]] std::uint32_t free_list_head() const noexcept { return free_list_head_; }
+
     /// Путь к файлу БД.
     [[nodiscard]] const std::string& path() const noexcept { return path_; }
 
@@ -81,6 +87,7 @@ private:
     std::string path_;
     std::uint32_t page_count_ = 0;
     std::uint32_t catalog_root_ = kInvalidPageId;
+    std::uint32_t free_list_head_ = kInvalidPageId;
     bool header_dirty_ = false;
 };
 

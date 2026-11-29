@@ -38,6 +38,7 @@ constexpr std::size_t kPageSizeOffset = 44;
 constexpr std::size_t kPageCountOffset = 48;
 constexpr std::size_t kCatalogRootOffset = 52;
 constexpr std::size_t kHeaderFlagsOffset = 56;
+constexpr std::size_t kFreeListOffset = 60;
 
 /// Синхронизировать файл с диском.
 void sync_file(std::FILE* file) {
@@ -103,6 +104,7 @@ DiskManager::~DiskManager() {
 Status DiskManager::initialize_header() {
     page_count_ = 1;
     catalog_root_ = kInvalidPageId;
+    free_list_head_ = kInvalidPageId;
     header_dirty_ = true;
     return flush();
 }
@@ -140,8 +142,15 @@ Status DiskManager::read_header() {
 
     page_count_ = load_u32(buffer.data() + kPageCountOffset);
     catalog_root_ = load_u32(buffer.data() + kCatalogRootOffset);
+    const std::uint32_t free_head_encoded = load_u32(buffer.data() + kFreeListOffset);
+    free_list_head_ =
+        free_head_encoded == 0 ? kInvalidPageId : static_cast<std::uint32_t>(free_head_encoded - 1);
     if (page_count_ == 0) {
         return Status::error(StatusCode::FileCorrupted, "заголовок БД содержит 0 страниц");
+    }
+    if (free_list_head_ != kInvalidPageId && free_list_head_ >= page_count_) {
+        return Status::error(StatusCode::FileCorrupted,
+                             "голова списка свободных страниц вне файла");
     }
 
     std::error_code error;
@@ -167,6 +176,9 @@ Status DiskManager::write_header_page() {
     store_u32(header.data() + kPageCountOffset, page_count_);
     store_u32(header.data() + kCatalogRootOffset, catalog_root_);
     store_u32(header.data() + kHeaderFlagsOffset, 0);
+    const std::uint32_t free_head_encoded =
+        free_list_head_ == kInvalidPageId ? 0 : free_list_head_ + 1;
+    store_u32(header.data() + kFreeListOffset, free_head_encoded);
     std::memcpy(bytes.data(), header.data(), kPageSize);
     set_page_checksum(bytes);
 
@@ -264,8 +276,28 @@ Status DiskManager::write_page(std::uint32_t page_id, const Page& page) {
     return Status::success();
 }
 
-/// Выделить новую страницу.
+/// Выделить страницу: сначала из free list, иначе в конце файла.
 Result<std::uint32_t> DiskManager::allocate_page() {
+    if (free_list_head_ != kInvalidPageId) {
+        const std::uint32_t page_id = free_list_head_;
+        Page freed;
+        const Status read = read_page(page_id, freed);
+        if (!read.ok()) {
+            return read;
+        }
+        free_list_head_ = freed.next_page_id();
+        header_dirty_ = true;
+
+        Page page;
+        page.set_page_id(page_id);
+        page.set_type(PageType::TableData);
+        const Status written = write_page(page_id, page);
+        if (!written.ok()) {
+            return written;
+        }
+        return page_id;
+    }
+
     const std::uint32_t page_id = page_count_;
     Page page;
     page.set_page_id(page_id);
@@ -275,6 +307,26 @@ Result<std::uint32_t> DiskManager::allocate_page() {
         return written;
     }
     return page_id;
+}
+
+/// Вернуть страницу в список свободных.
+Status DiskManager::free_page(std::uint32_t page_id) {
+    if (page_id == 0 || page_id >= page_count_) {
+        return Status::error(StatusCode::PageNotFound,
+                             std::format("нельзя освободить страницу {}", page_id));
+    }
+
+    Page page;
+    page.set_page_id(page_id);
+    page.set_type(PageType::TableData);
+    page.set_next_page_id(free_list_head_);
+    const Status written = write_page(page_id, page);
+    if (!written.ok()) {
+        return written;
+    }
+    free_list_head_ = page_id;
+    header_dirty_ = true;
+    return Status::success();
 }
 
 /// Сбросить заголовок и выполнить fsync.

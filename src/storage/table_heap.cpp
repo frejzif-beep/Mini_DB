@@ -256,6 +256,33 @@ Result<std::uint64_t> TableHeap::count_rows() const {
     return count;
 }
 
+/// Собрать номера всех страниц таблицы.
+Result<std::vector<std::uint32_t>> TableHeap::page_ids() const {
+    if (!init_status_.ok()) {
+        return init_status_;
+    }
+
+    std::vector<std::uint32_t> ids;
+    std::uint32_t current = first_page_id_;
+    std::uint64_t visited = 0;
+    while (current != kInvalidPageId) {
+        if (++visited > kMaxPagesToVisit) {
+            return Status::error(StatusCode::FileCorrupted,
+                                 "цепочка страниц таблицы зациклена");
+        }
+        ids.push_back(current);
+
+        auto page = buffer_pool_.fetch_page(current);
+        if (!page.ok()) {
+            return page.status();
+        }
+        const std::uint32_t next = page.value()->next_page_id();
+        (void)buffer_pool_.unpin_page(current, false);
+        current = next;
+    }
+    return ids;
+}
+
 /// Задать первую страницу и перестроить карту.
 Status TableHeap::set_first_page_id(std::uint32_t page_id) {
     first_page_id_ = page_id;
