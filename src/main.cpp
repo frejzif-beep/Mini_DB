@@ -1,11 +1,10 @@
-// ============================================================================
 //  MiniDB — точка входа CLI
 //
 //  Разбирает аргументы командной строки (--help, --version, --create,
 //  -c/-f, --log-level, --buffer-pool-size), проверяет их сочетания
 //  и возвращает коды 0/1/2/3. Работа с файлом БД появится на этапе 3.
-// ============================================================================
 
+#include "minidb/cli/repl.hpp"
 #include "minidb/common/logging.hpp"
 #include "minidb/common/result.hpp"
 #include "minidb/common/status.hpp"
@@ -13,6 +12,7 @@
 
 #include <charconv>
 #include <cstddef>
+#include <cstdio>
 #include <format>
 #include <iostream>
 #include <string>
@@ -20,9 +20,15 @@
 #include <system_error>
 #include <utility>
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
-/// Коды возврата процесса (см. раздел 14 плана).
+/// Коды возврата процесса.
 enum class ExitCode : int {
     Ok = 0,
     SqlError = 1,
@@ -30,6 +36,7 @@ enum class ExitCode : int {
     UsageError = 3,
 };
 
+/// Разобранные аргументы командной строки.
 struct Options {
     std::string db_path;
     std::string log_level = "info";
@@ -42,6 +49,7 @@ struct Options {
     bool color = true;
 };
 
+/// Напечатать справку по использованию.
 void print_usage(std::ostream& out) {
     out << "MiniDB — мини-СУБД на C++20\n\n"
            "Использование:\n"
@@ -62,12 +70,23 @@ void print_usage(std::ostream& out) {
            "  minidb data/shop.mdb -c \"SELECT COUNT(*) FROM users\"\n";
 }
 
+/// Напечатать версию, тип сборки и сведения о компиляторе.
 void print_version(std::ostream& out) {
     out << minidb::kProjectName << ' ' << minidb::version_string() << " (" << minidb::kBuildType
         << ", " << minidb::compiler_name() << ' ' << minidb::compiler_version_string() << ", "
         << minidb::cpp_standard_string() << ")\n";
 }
 
+/// Проверить, является ли стандартный ввод терминалом (нужно для приглашения REPL).
+bool stdin_is_tty() {
+#if defined(_WIN32)
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
+}
+
+/// Разобрать положительное целое (например, размер буферного пула).
 minidb::Result<std::size_t> parse_positive_size(std::string_view text, std::string_view flag) {
     std::size_t value = 0;
     const char* begin = text.data();
@@ -82,10 +101,12 @@ minidb::Result<std::size_t> parse_positive_size(std::string_view text, std::stri
     return value;
 }
 
+/// Разобрать все аргументы; при ошибке вернуть Status с пояснением.
 minidb::Result<Options> parse_args(int argc, char** argv) {
     Options options;
     bool db_path_set = false;
 
+    // Взять значение следующего аргумента (для флагов вида "--log-level debug").
     auto require_value = [&](int& index, std::string_view flag) -> minidb::Result<std::string> {
         if (index + 1 >= argc) {
             return minidb::Status::error(minidb::StatusCode::InvalidArgument,
@@ -190,6 +211,7 @@ minidb::Result<Options> parse_args(int argc, char** argv) {
         db_path_set = true;
     }
 
+    // --help/--version важнее остальных проверок.
     if (options.show_help || options.show_version) {
         return options;
     }
@@ -212,6 +234,7 @@ minidb::Result<Options> parse_args(int argc, char** argv) {
 
 }  // namespace
 
+/// Точка входа: разобрать аргументы, настроить логгер, выполнить режим.
 int main(int argc, char** argv) {
     const auto parsed = parse_args(argc, argv);
     if (!parsed.ok()) {
@@ -243,11 +266,22 @@ int main(int argc, char** argv) {
     minidb::log::debug("файл БД: {}", options.db_path);
     minidb::log::debug("буферный пул: {} МБ", options.buffer_pool_mb);
     minidb::log::debug("цветной вывод: {}", options.color ? "да" : "нет");
+    minidb::log::debug("интерактивный ввод: {}", stdin_is_tty() ? "да" : "нет");
 
-    std::cout << minidb::kProjectName << ' ' << minidb::version_string() << " · "
-              << (options.create_db ? "создание БД" : "открытие БД") << ": " << options.db_path
-              << '\n';
-    std::cerr << "Движок MiniDB ещё не реализован: этап 0 завершён, работа с файлом БД "
-                 "появится на этапе 3.\n";
-    return static_cast<int>(ExitCode::DbError);
+    minidb::cli::ReplOptions repl_options;
+    repl_options.db_path = options.db_path;
+    repl_options.color = options.color;
+    repl_options.create = options.create_db;
+    repl_options.interactive = stdin_is_tty();
+
+    minidb::cli::Repl repl(std::move(repl_options));
+
+    if (!options.command.empty()) {
+        return repl.execute_one(options.command) ? static_cast<int>(ExitCode::Ok)
+                                                 : static_cast<int>(ExitCode::SqlError);
+    }
+    if (!options.script.empty()) {
+        return repl.run_script_file(options.script);
+    }
+    return repl.run();
 }

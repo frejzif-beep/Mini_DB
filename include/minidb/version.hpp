@@ -1,9 +1,7 @@
-// ============================================================================
-//  MiniDB — версия и сведения о сборке
+// MiniDB — версия и сведения о сборке
 //
 //  Константы версии и version_string(), а также имя/версия компилятора
 //  и стандарт C++, с которым собран бинарник (используется в --version).
-// ============================================================================
 
 #pragma once
 
@@ -13,13 +11,16 @@
 
 namespace minidb {
 
+// Номера версии: major.minor.patch.
 inline constexpr int kVersionMajor = 0;
 inline constexpr int kVersionMinor = 1;
 inline constexpr int kVersionPatch = 0;
 
+// Название проекта и строка версии для документации.
 inline constexpr std::string_view kProjectName = "MiniDB";
 inline constexpr std::string_view kVersionString = "0.1.0";
 
+// Тип сборки: "Debug" или "Release" (определяется макросом NDEBUG).
 inline constexpr std::string_view kBuildType =
 #if defined(NDEBUG)
     "Release";

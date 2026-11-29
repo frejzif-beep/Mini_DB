@@ -19,6 +19,7 @@ namespace {
 
 /// Возвращает логгер в исходное состояние даже при провале проверки.
 struct LoggingGuard {
+    /// Сбросить sink и вернуть уровень Info после теста.
     ~LoggingGuard() {
         minidb::log::reset_sink();
         minidb::log::set_level(minidb::log::Level::Info);
@@ -27,6 +28,7 @@ struct LoggingGuard {
 
 }  // namespace
 
+/// Разбор уровней из текста, включая синонимы и регистр.
 MINIDB_TEST(logging, parse_level) {
     using minidb::log::Level;
     using minidb::log::parse_level;
@@ -43,6 +45,7 @@ MINIDB_TEST(logging, parse_level) {
     CHECK_FALSE(parse_level("").has_value());
 }
 
+/// Текстовые имена уровней.
 MINIDB_TEST(logging, level_names) {
     using minidb::log::Level;
     using minidb::log::level_name;
@@ -53,6 +56,7 @@ MINIDB_TEST(logging, level_names) {
     CHECK_EQ(level_name(Level::Debug), std::string_view{"DEBUG"});
 }
 
+/// Включённые сообщения доходят до sink с нужным уровнем и текстом.
 MINIDB_TEST(logging, sink_receives_enabled_messages) {
     LoggingGuard guard;
 
@@ -73,6 +77,7 @@ MINIDB_TEST(logging, sink_receives_enabled_messages) {
     CHECK_EQ(captured[1].second, std::string{"код 42"});
 }
 
+/// Уровень Error отсекает info/warn/debug.
 MINIDB_TEST(logging, level_filters_messages) {
     LoggingGuard guard;
 
@@ -91,6 +96,7 @@ MINIDB_TEST(logging, level_filters_messages) {
     CHECK_EQ(calls, 1);
 }
 
+/// Смена уровня сохраняется и влияет на enabled().
 MINIDB_TEST(logging, level_roundtrip) {
     LoggingGuard guard;
 

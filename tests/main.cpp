@@ -7,6 +7,7 @@
 
 #include "framework.hpp"
 
+/// Запустить все тесты и вернуть код результата.
 int main(int argc, char** argv) {
     return minidb::test::Registry::instance().run_all(argc, argv);
 }

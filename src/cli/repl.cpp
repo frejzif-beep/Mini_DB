@@ -1,0 +1,479 @@
+// MiniDB — реализация консольного REPL
+//
+//  Многострочный ввод до `;`, мета-команды (.help/.quit/.history/.read),
+//  разбор SQL парсером и понятные итоги: "OK ..." либо "ОШИБКА ...".
+//  Исполнение запросов и каталог появятся на этапах 2–4, поэтому сейчас
+//  REPL честно сообщает, что запрос успешно разобран.
+
+#include "minidb/cli/repl.hpp"
+
+#include "minidb/exec/ddl_executor.hpp"
+#include "minidb/sql/ast.hpp"
+#include "minidb/sql/parser.hpp"
+#include "minidb/version.hpp"
+
+#include <chrono>
+#include <csignal>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace minidb::cli {
+namespace {
+
+/// Флаг прерывания по Ctrl+C (обработчик сигнала не должен делать ничего сложного).
+volatile std::sig_atomic_t g_interrupted = 0;
+
+/// Обработчик Ctrl+C: только выставить флаг.
+void handle_sigint(int) {
+    g_interrupted = 1;
+}
+
+/// Убрать пробелы по краям.
+std::string trim_copy(std::string_view text) {
+    std::size_t begin = 0;
+    std::size_t end = text.size();
+    while (begin < end && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' ||
+                           text[begin] == '\n')) {
+        ++begin;
+    }
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+                           text[end - 1] == '\r' || text[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string{text.substr(begin, end - begin)};
+}
+
+/// Привести ASCII-строку к нижнему регистру.
+std::string to_lower_ascii(std::string_view text) {
+    std::string result;
+    result.reserve(text.size());
+    for (const char c : text) {
+        result += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return result;
+}
+
+/// Заменить переводы строк и повторные пробелы одним пробелом (для истории).
+std::string collapse_whitespace(std::string_view text) {
+    std::string result;
+    bool pending_space = false;
+    for (const char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            pending_space = !result.empty();
+            continue;
+        }
+        if (pending_space) {
+            result += ' ';
+            pending_space = false;
+        }
+        result += c;
+    }
+    return result;
+}
+
+/// Есть ли в тексте что-то кроме пробелов, комментариев и `;`.
+bool has_sql_content(std::string_view text) {
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';') {
+            continue;
+        }
+        if (c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+            while (i < text.size() && text[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Найти конец первой инструкции (`;` вне строки и комментария).
+std::optional<std::size_t> find_statement_end(std::string_view text) {
+    bool in_string = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (in_string) {
+            if (c == '\'') {
+                if (i + 1 < text.size() && text[i + 1] == '\'') {
+                    ++i;
+                } else {
+                    in_string = false;
+                }
+            }
+            continue;
+        }
+        if (c == '\'') {
+            in_string = true;
+            continue;
+        }
+        if (c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+            while (i < text.size() && text[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+        if (c == ';') {
+            return i + 1;
+        }
+    }
+    return std::nullopt;
+}
+
+/// Разбить текст скрипта на инструкции по `;`.
+std::vector<std::string> split_statements(std::string_view text) {
+    std::vector<std::string> result;
+    std::string_view rest = text;
+
+    while (const auto end = find_statement_end(rest)) {
+        std::string statement = trim_copy(rest.substr(0, *end));
+        if (has_sql_content(statement)) {
+            result.push_back(std::move(statement));
+        }
+        rest.remove_prefix(*end);
+    }
+
+    std::string tail = trim_copy(rest);
+    if (has_sql_content(tail)) {
+        result.push_back(std::move(tail));
+    }
+    return result;
+}
+
+/// Краткое описание разобранной инструкции для строки "OK ...".
+std::string statement_summary(const sql::Statement& statement) {
+    switch (statement.kind()) {
+        case sql::StatementKind::CreateTable: {
+            const auto& create = static_cast<const sql::CreateTableStmt&>(statement);
+            return std::format("CREATE TABLE {}  ·  колонок {}", create.table,
+                               create.columns.size());
+        }
+        case sql::StatementKind::DropTable: {
+            const auto& drop = static_cast<const sql::DropTableStmt&>(statement);
+            return std::format("DROP TABLE {}", drop.table);
+        }
+        case sql::StatementKind::DescribeTable: {
+            const auto& describe = static_cast<const sql::DescribeStmt&>(statement);
+            return std::format("DESCRIBE {}", describe.table);
+        }
+        case sql::StatementKind::Insert: {
+            const auto& insert = static_cast<const sql::InsertStmt&>(statement);
+            return std::format("INSERT {}  ·  строк {}  ·  разбор успешен (исполнение — этап 3)",
+                               insert.table, insert.rows.size());
+        }
+        case sql::StatementKind::Select: {
+            const auto& select = static_cast<const sql::SelectStmt&>(statement);
+            std::string from = select.has_from ? std::format("  ·  FROM {}", select.from_table)
+                                               : std::string{"  ·  без FROM"};
+            return std::format("SELECT  ·  выражений {}{}  ·  разбор успешен (исполнение — этап 4)",
+                               select.items.size(), from);
+        }
+    }
+    return "запрос разобран";
+}
+
+}  // namespace
+
+/// Создать REPL.
+Repl::Repl(ReplOptions options) : options_(std::move(options)) {}
+
+/// Напечатать баннер сессии.
+void Repl::print_banner() const {
+    std::cout << kProjectName << ' ' << version_string() << " · SQL-фронтенд и REPL · "
+              << kBuildType << '\n';
+    std::cout << "БД: " << options_.db_path;
+    if (options_.create) {
+        std::cout << " · режим создания (файл появится на этапе 3)";
+    } else {
+        std::cout << " · каталог в памяти (хранение — этап 3)";
+    }
+    std::cout << '\n';
+    std::cout << "Подсказка: .help — команды, .quit — выход\n\n";
+}
+
+/// Справка по мета-командам.
+void Repl::print_help() const {
+    std::cout << "Мета-команды:\n"
+                 "  .help              эта справка\n"
+                 "  .history           история запросов сессии\n"
+                 "  .read <файл>       выполнить SQL-скрипт\n"
+                 "  .tables            список таблиц\n"
+                 "  .schema [таблица]  DDL таблицы (всех — без аргумента)\n"
+                 "  .quit | .exit      выход\n\n"
+                 "SQL, который уже работает:\n"
+                 "  CREATE TABLE ...;  DROP TABLE ...;  DESCRIBE ...;\n"
+                 "SQL, который пока только разбирается:\n"
+                 "  INSERT INTO ...;  SELECT ...;\n"
+                 "Хранение и выполнение запросов появятся на этапах 3–4.\n";
+}
+
+/// История запросов сессии.
+void Repl::print_history() const {
+    if (history_.empty()) {
+        std::cout << "История пуста.\n";
+        return;
+    }
+    std::cout << "История (" << history_.size() << "):\n";
+    for (std::size_t i = 0; i < history_.size(); ++i) {
+        std::cout << std::format("  {:>2}. {}\n", i + 1, history_[i]);
+    }
+}
+
+/// Список таблиц каталога.
+void Repl::print_tables() const {
+    if (catalog_.table_count() == 0) {
+        std::cout << "Таблиц пока нет.\n";
+        return;
+    }
+
+    std::cout << "Таблицы (" << catalog_.table_count() << "):\n";
+    for (const std::string& name : catalog_.table_names()) {
+        auto table = catalog_.find_table(name);
+        if (table.ok()) {
+            std::cout << std::format("  {}  ·  колонок {}\n", table.value()->name,
+                                     table.value()->schema.size());
+        }
+    }
+}
+
+/// Схема одной таблицы или всех таблиц.
+void Repl::print_schema(std::string_view table) const {
+    if (!table.empty()) {
+        auto found = catalog_.find_table(table);
+        if (!found.ok()) {
+            print_error(found.status());
+            return;
+        }
+        std::cout << found.value()->schema.to_sql(found.value()->name);
+        return;
+    }
+
+    if (catalog_.table_count() == 0) {
+        std::cout << "Таблиц пока нет.\n";
+        return;
+    }
+
+    for (const std::string& name : catalog_.table_names()) {
+        auto found = catalog_.find_table(name);
+        if (found.ok()) {
+            std::cout << found.value()->schema.to_sql(found.value()->name);
+        }
+    }
+}
+
+/// Сообщение об ошибке (красное, если цвет включён).
+void Repl::print_error(const Status& status) const {
+    const std::string text = status.to_string();
+    if (options_.color) {
+        std::cerr << "\033[31mОШИБКА\033[0m " << text;
+    } else {
+        std::cerr << "ОШИБКА " << text;
+    }
+    if (text.empty() || text.back() != '\n') {
+        std::cerr << '\n';
+    }
+}
+
+/// Успешный итог с временем выполнения.
+void Repl::print_ok(std::string_view summary, double seconds) const {
+    if (options_.color) {
+        std::cout << "\033[32mOK\033[0m";
+    } else {
+        std::cout << "OK";
+    }
+    std::cout << "  " << summary << std::format("  ·  {:.3f} c\n", seconds);
+}
+
+/// Обработать мета-команду; false — выход.
+bool Repl::handle_meta_command(std::string_view command) {
+    const std::string trimmed = trim_copy(command);
+    const std::size_t space = trimmed.find_first_of(" \t");
+    const std::string word = to_lower_ascii(
+        space == std::string::npos ? std::string_view{trimmed} : std::string_view{trimmed}.substr(0, space));
+    const std::string argument =
+        space == std::string::npos ? std::string{} : trim_copy(std::string_view{trimmed}.substr(space));
+
+    if (word == ".quit" || word == ".exit" || word == ".q") {
+        return false;
+    }
+    if (word == ".help" || word == ".h" || word == ".?") {
+        print_help();
+        return true;
+    }
+    if (word == ".history") {
+        print_history();
+        return true;
+    }
+    if (word == ".read") {
+        if (argument.empty()) {
+            print_error(Status::error(StatusCode::InvalidArgument, "использование: .read <файл>"));
+            return true;
+        }
+        (void)run_script_file(argument);
+        return true;
+    }
+    if (word == ".tables") {
+        print_tables();
+        return true;
+    }
+    if (word == ".schema") {
+        print_schema(argument);
+        return true;
+    }
+
+    print_error(Status::error(StatusCode::InvalidArgument,
+                              std::format("неизвестная мета-команда \"{}\"", trimmed)));
+    return true;
+}
+
+/// Выполнить одну инструкцию и напечатать итог.
+bool Repl::execute_statement_text(std::string_view statement) {
+    std::string sql = trim_copy(statement);
+    if (!sql.empty() && sql.back() != ';') {
+        sql += ';';
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    auto parsed = sql::Parser::parse(sql);
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+    if (!parsed.ok()) {
+        print_error(parsed.status());
+        return false;
+    }
+
+    const sql::Statement& parsed_statement = *parsed.value();
+    const bool is_ddl = parsed_statement.kind() == sql::StatementKind::CreateTable ||
+                        parsed_statement.kind() == sql::StatementKind::DropTable ||
+                        parsed_statement.kind() == sql::StatementKind::DescribeTable;
+    if (is_ddl) {
+        auto result = exec::execute_ddl(catalog_, parsed_statement);
+        if (!result.ok()) {
+            print_error(result.status());
+            return false;
+        }
+        if (!result.value().output.empty()) {
+            std::cout << result.value().output;
+        }
+        print_ok(result.value().summary, seconds);
+        return true;
+    }
+
+    print_ok(statement_summary(parsed_statement), seconds);
+    return true;
+}
+
+/// Выполнить одну SQL-инструкцию (режим -c).
+bool Repl::execute_one(std::string_view sql) {
+    const std::string text = trim_copy(sql);
+    if (text.empty()) {
+        return true;
+    }
+    history_.push_back(collapse_whitespace(text));
+    return execute_statement_text(text);
+}
+
+/// Выполнить текст из нескольких инструкций.
+bool Repl::execute_script_text(std::string_view text) {
+    bool success = true;
+    for (const std::string& statement : split_statements(text)) {
+        history_.push_back(collapse_whitespace(statement));
+        if (!execute_statement_text(statement)) {
+            success = false;
+            break;
+        }
+    }
+    return success;
+}
+
+/// Выполнить SQL-файл.
+int Repl::run_script_file(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        print_error(Status::error(StatusCode::FileNotFound,
+                                  std::format("не удалось открыть файл \"{}\"", path)));
+        return 2;
+    }
+
+    const std::string text{std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>()};
+    return execute_script_text(text) ? 0 : 1;
+}
+
+/// Интерактивный цикл REPL.
+int Repl::run() {
+    std::signal(SIGINT, handle_sigint);
+
+    if (options_.interactive) {
+        print_banner();
+    }
+
+    std::string buffer;
+    while (true) {
+        if (options_.interactive) {
+            std::cout << (buffer.empty() ? "minidb> " : "minidb-> ") << std::flush;
+        }
+
+        std::string line;
+        if (!std::getline(std::cin, line)) {
+            if (g_interrupted != 0) {
+                g_interrupted = 0;
+                std::cin.clear();
+                buffer.clear();
+                std::cout << "\n";
+                continue;
+            }
+            break;  // конец ввода
+        }
+
+        if (g_interrupted != 0) {
+            g_interrupted = 0;
+            buffer.clear();
+            std::cout << "\n";
+            continue;
+        }
+
+        const std::string trimmed = trim_copy(line);
+        if (buffer.empty() && !trimmed.empty() && trimmed.front() == '.') {
+            if (!handle_meta_command(trimmed)) {
+                return 0;
+            }
+            continue;
+        }
+
+        if (!buffer.empty()) {
+            buffer += '\n';
+        }
+        buffer += line;
+
+        while (const auto end = find_statement_end(buffer)) {
+            std::string statement = trim_copy(std::string_view{buffer}.substr(0, *end));
+            buffer.erase(0, *end);
+            if (has_sql_content(statement)) {
+                history_.push_back(collapse_whitespace(statement));
+                execute_statement_text(statement);
+            }
+        }
+
+        if (!has_sql_content(buffer)) {
+            buffer.clear();
+        }
+    }
+
+    // Выполнить незавершённый последний запрос (например, при вводе из файла без `;`).
+    if (has_sql_content(buffer)) {
+        history_.push_back(collapse_whitespace(buffer));
+        execute_statement_text(buffer);
+    }
+    return 0;
+}
+
+}  // namespace minidb::cli

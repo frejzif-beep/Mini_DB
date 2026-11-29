@@ -18,6 +18,7 @@ using minidb::Result;
 using minidb::Status;
 using minidb::StatusCode;
 
+/// Успешный статус по умолчанию: ok(), код Ok, понятный текст.
 MINIDB_TEST(status, ok_status) {
     const Status status;
     CHECK(status.ok());
@@ -28,11 +29,13 @@ MINIDB_TEST(status, ok_status) {
     CHECK_EQ(status.to_string(), std::string{"OK: успех"});
 }
 
+/// Фабрика success() даёт тот же успешный статус.
 MINIDB_TEST(status, success_factory) {
     CHECK(Status::success().ok());
     CHECK_EQ(Status::success(), Status{});
 }
 
+/// Ошибка без своего текста берёт стандартный текст кода.
 MINIDB_TEST(status, error_uses_default_message) {
     const Status status = Status::error(StatusCode::TableNotFound);
     CHECK_FALSE(status.ok());
@@ -42,6 +45,7 @@ MINIDB_TEST(status, error_uses_default_message) {
     CHECK_EQ(status.message(), std::string_view{"таблица не найдена"});
 }
 
+/// Своё сообщение сохраняется и попадает в строку вывода.
 MINIDB_TEST(status, error_keeps_custom_message) {
     const Status status = Status::error(StatusCode::ParseError, "ожидалась ';'");
     CHECK_EQ(status.code_id(), std::string_view{"E-PARSE-01"});
@@ -49,6 +53,7 @@ MINIDB_TEST(status, error_keeps_custom_message) {
     CHECK_EQ(status.to_string(), std::string{"E-PARSE-01: ожидалась ';'"});
 }
 
+/// Сравнение учитывает и код, и текст.
 MINIDB_TEST(status, equality) {
     CHECK(Status::error(StatusCode::TableNotFound) == Status::error(StatusCode::TableNotFound));
     CHECK(Status::error(StatusCode::TableNotFound) !=
@@ -57,6 +62,7 @@ MINIDB_TEST(status, equality) {
     CHECK_EQ(Status{}, Status::success());
 }
 
+/// Result<T> хранит значение и сообщает успех.
 MINIDB_TEST(result, holds_value) {
     const Result<int> result = 42;
     CHECK(result.ok());
@@ -65,6 +71,7 @@ MINIDB_TEST(result, holds_value) {
     CHECK(result.status().ok());
 }
 
+/// Result<T> хранит ошибку и умеет вернуть запасное значение.
 MINIDB_TEST(result, holds_error) {
     const Result<int> result = Status::error(StatusCode::InvalidArgument, "плохой аргумент");
     CHECK_FALSE(result.ok());
@@ -74,6 +81,7 @@ MINIDB_TEST(result, holds_error) {
     CHECK_EQ(result.value_or(7), 7);
 }
 
+/// Значение можно переместить из временного Result.
 MINIDB_TEST(result, moves_string_value) {
     Result<std::string> result = std::string("привет");
     CHECK_EQ(result.value(), std::string{"привет"});
@@ -81,6 +89,7 @@ MINIDB_TEST(result, moves_string_value) {
     CHECK_EQ(taken, std::string{"привет"});
 }
 
+/// Result<void> хранит только статус.
 MINIDB_TEST(result, void_specialization) {
     const Result<void> good;
     CHECK(good.ok());

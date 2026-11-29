@@ -23,19 +23,22 @@ namespace minidb::test {
 /// Исключение проваленной проверки.
 class Failure : public std::exception {
 public:
+    /// Сохранить текст ошибки проверки.
     explicit Failure(std::string message) : message_(std::move(message)) {}
 
+    /// Текст ошибки для отчёта.
     [[nodiscard]] const char* what() const noexcept override { return message_.c_str(); }
 
 private:
     std::string message_;
 };
 
-/// Провалить текущий тест с сообщением.
+/// Провалить текущий тест с сообщением и местом в файле.
 [[noreturn]] inline void fail(std::string message, const char* file, int line) {
     throw Failure(std::format("{}:{}: {}", file, line, message));
 }
 
+/// Собрать сообщение для CHECK_EQ/CHECK_NE: выражения и оба значения.
 template <typename Actual, typename Expected>
 std::string describe_binary(const char* op,
                             const char* actual_expr,
@@ -44,16 +47,18 @@ std::string describe_binary(const char* op,
                             const Expected& expected) {
     std::ostringstream os;
     os << "проверка " << op << "(" << actual_expr << ", " << expected_expr << ") провалилась\n"
-       << "    фактически: " << actual << "\n"
-       << "    ожидалось : " << expected;
+       << "фактически: " << actual << "\n"
+       << "ожидалось : " << expected;
     return os.str();
 }
 
+/// Один зарегистрированный тест.
 struct TestCase {
     std::string_view suite;
     std::string_view name;
     void (*fn)();
 
+    /// Полное имя теста "группа.имя" для отчёта и фильтра.
     [[nodiscard]] std::string full_name() const {
         return std::string(suite) + "." + std::string(name);
     }
@@ -62,16 +67,20 @@ struct TestCase {
 /// Реестр тестов и раннер.
 class Registry {
 public:
+    /// Единственный реестр на процесс.
     static Registry& instance() {
         static Registry registry;
         return registry;
     }
 
+    /// Добавить тест (вызывается регистратором при старте).
     void add(TestCase test_case) { tests_.push_back(test_case); }
 
+    /// Все зарегистрированные тесты.
     [[nodiscard]] const std::vector<TestCase>& tests() const noexcept { return tests_; }
 
-    /// Аргументы: `--list`, `--filter=подстрока`.
+    /// Запустить тесты. Аргументы: `--list`, `--filter=подстрока`.
+    /// Возвращает 0, если провалов нет, иначе 1.
     int run_all(int argc, char** argv) {
         std::string filter;
         bool list_only = false;
@@ -152,6 +161,7 @@ private:
 
 /// Регистратор теста (срабатывает при статической инициализации).
 struct Registrar {
+    /// Добавить тест в реестр при загрузке программы.
     Registrar(std::string_view suite, std::string_view name, void (*fn)()) {
         Registry::instance().add(TestCase{suite, name, fn});
     }
@@ -159,6 +169,7 @@ struct Registrar {
 
 }  // namespace minidb::test
 
+/// Объявить и зарегистрировать тест: MINIDB_TEST(группа, имя) { ... }.
 #define MINIDB_TEST(suite_name, test_name)                                              \
     static void minidb_test_##suite_name##_##test_name();                               \
     namespace {                                                                         \
@@ -167,6 +178,7 @@ struct Registrar {
     }                                                                                   \
     static void minidb_test_##suite_name##_##test_name()
 
+/// Проверить условие; при провале — сообщение и номер строки.
 #define CHECK(condition)                                                                \
     do {                                                                                \
         if (!(condition)) {                                                             \
@@ -175,6 +187,7 @@ struct Registrar {
         }                                                                               \
     } while (false)
 
+/// Проверить равенство двух значений; при провале показать оба.
 #define CHECK_EQ(actual, expected)                                                      \
     do {                                                                                \
         const auto minidb_actual = (actual);                                            \
@@ -187,6 +200,7 @@ struct Registrar {
         }                                                                               \
     } while (false)
 
+/// Проверить неравенство двух значений; при провале показать оба.
 #define CHECK_NE(actual, expected)                                                      \
     do {                                                                                \
         const auto minidb_actual = (actual);                                            \
@@ -199,5 +213,8 @@ struct Registrar {
         }                                                                               \
     } while (false)
 
+/// Проверить, что условие истинно.
 #define CHECK_TRUE(condition) CHECK(condition)
+
+/// Проверить, что условие ложно.
 #define CHECK_FALSE(condition) CHECK(!(condition))

@@ -1,0 +1,11 @@
+CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL, age INT DEFAULT 18);
+CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount DOUBLE);
+CREATE TABLE USERS (id INT PRIMARY KEY);
+.tables
+.schema users
+.schema
+DESCRIBE orders;
+DROP TABLE orders;
+DESCRIBE missing;
+.tables
+.quit

@@ -1,10 +1,8 @@
-// ============================================================================
 //  MiniDB — типы значений (TypeId)
 //
 //  Перечисление поддерживаемых типов (INT, BIGINT, DOUBLE, BOOL, VARCHAR)
 //  и вспомогательные constexpr-функции: имя типа, размер в байтах,
 //  проверки "целый / числовой / фиксированного размера".
-// ============================================================================
 
 #pragma once
 
@@ -28,7 +26,7 @@ enum class TypeId : std::uint8_t {
     Varchar,  ///< строка переменной длины
 };
 
-/// Имя типа в SQL-нотации.
+/// Имя типа в SQL-нотации ("INT", "VARCHAR", ...).
 [[nodiscard]] constexpr std::string_view type_name(TypeId type) noexcept {
     switch (type) {
         case TypeId::Invalid: return "INVALID";
@@ -41,6 +39,7 @@ enum class TypeId : std::uint8_t {
     return "INVALID";
 }
 
+/// Печать типа в поток (удобно в тестах и сообщениях об ошибках).
 inline std::ostream& operator<<(std::ostream& os, TypeId type) {
     return os << type_name(type);
 }

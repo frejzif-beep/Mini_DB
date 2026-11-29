@@ -1,11 +1,9 @@
-// ============================================================================
-//  MiniDB — коды ошибок и тип Status
+// MiniDB — коды ошибок и тип Status
 //
 //  Здесь описаны все коды ошибок системы (StatusCode) с именами,
 //  пользовательскими ID вида "E-TABLE-01" и текстами на русском, а также
 //  класс Status — результат операции, который вместо исключений переносит
 //  код ошибки и необязательное пояснение.
-// ============================================================================
 
 #pragma once
 
@@ -169,6 +167,7 @@ enum class StatusCode : std::uint8_t {
     return "неизвестная ошибка";
 }
 
+/// Печать кода ошибки в поток (имя кода без текста).
 inline std::ostream& operator<<(std::ostream& os, StatusCode code) {
     return os << status_code_name(code);
 }
@@ -179,26 +178,34 @@ inline std::ostream& operator<<(std::ostream& os, StatusCode code) {
 /// через Status. Объект дешёвый: код + строка (обычно пустая, SSO).
 class [[nodiscard]] Status {
 public:
+    /// Успешный статус.
     Status() noexcept = default;
 
+    /// Статус с кодом и необязательным текстом ошибки.
     Status(StatusCode code, std::string message = {}) noexcept
         : code_(code), message_(std::move(message)) {}
 
     /// Успешный статус (эквивалент Status{}).
     [[nodiscard]] static Status success() noexcept { return Status{}; }
 
+    /// Статус-ошибка с кодом и необязательным пояснением.
     [[nodiscard]] static Status error(StatusCode code, std::string message = {}) {
         return Status{code, std::move(message)};
     }
 
+    /// Успешно ли завершилась операция.
     [[nodiscard]] bool ok() const noexcept { return code_ == StatusCode::Ok; }
 
+    /// То же, что ok(): позволяет писать `if (status)`.
     explicit operator bool() const noexcept { return ok(); }
 
+    /// Код ошибки.
     [[nodiscard]] StatusCode code() const noexcept { return code_; }
 
+    /// Короткое английское имя кода.
     [[nodiscard]] std::string_view code_name() const noexcept { return status_code_name(code_); }
 
+    /// Пользовательский ID вида "E-TABLE-01".
     [[nodiscard]] std::string_view code_id() const noexcept { return status_code_id(code_); }
 
     /// Пользовательское сообщение, если задано, иначе стандартное для кода.
@@ -214,9 +221,13 @@ private:
     std::string message_;
 };
 
+/// Статусы равны, если совпадают код и текст.
 [[nodiscard]] bool operator==(const Status& lhs, const Status& rhs) noexcept;
+
+/// Статусы различаются, если отличается код или текст.
 [[nodiscard]] bool operator!=(const Status& lhs, const Status& rhs) noexcept;
 
+/// Печать статуса в поток.
 std::ostream& operator<<(std::ostream& os, const Status& status);
 
 }  // namespace minidb
