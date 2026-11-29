@@ -23,6 +23,8 @@ enum class ExprKind : std::uint8_t {
     Unary,
     Binary,
     IsNull,
+    In,
+    Between,
     FunctionCall,
 };
 
@@ -102,6 +104,7 @@ struct BinaryExpr final : Expr {
         And,
         Or,
         Like,
+        NotLike,
     };
 
     /// Создать бинарную операцию.
@@ -130,6 +133,43 @@ struct IsNullExpr final : Expr {
     [[nodiscard]] ExprKind kind() const noexcept override { return ExprKind::IsNull; }
 
     ExprPtr operand;
+    bool negated = false;
+};
+
+/// Проверка `expr [NOT] IN (значения...)`.
+struct InExpr final : Expr {
+    /// Создать IN/NOT IN.
+    InExpr(ExprPtr operand_expr, std::vector<ExprPtr> list, bool is_negated, Position position)
+        : operand(std::move(operand_expr)), values(std::move(list)), negated(is_negated) {
+        pos = position;
+    }
+
+    /// Вид узла.
+    [[nodiscard]] ExprKind kind() const noexcept override { return ExprKind::In; }
+
+    ExprPtr operand;
+    std::vector<ExprPtr> values;
+    bool negated = false;
+};
+
+/// Проверка `expr [NOT] BETWEEN low AND high`.
+struct BetweenExpr final : Expr {
+    /// Создать BETWEEN/NOT BETWEEN.
+    BetweenExpr(ExprPtr operand_expr, ExprPtr low_expr, ExprPtr high_expr, bool is_negated,
+                Position position)
+        : operand(std::move(operand_expr)),
+          low(std::move(low_expr)),
+          high(std::move(high_expr)),
+          negated(is_negated) {
+        pos = position;
+    }
+
+    /// Вид узла.
+    [[nodiscard]] ExprKind kind() const noexcept override { return ExprKind::Between; }
+
+    ExprPtr operand;
+    ExprPtr low;
+    ExprPtr high;
     bool negated = false;
 };
 
@@ -162,6 +202,13 @@ struct SelectItem {
     Position pos;
 };
 
+/// Элемент ORDER BY: выражение и направление.
+struct OrderByItem {
+    ExprPtr expr;
+    bool descending = false;
+    Position pos;
+};
+
 /// Определение колонки в CREATE TABLE.
 struct ColumnDef {
     std::string name;
@@ -182,6 +229,9 @@ enum class StatementKind : std::uint8_t {
     DescribeTable,
     Insert,
     Select,
+    Update,
+    Delete,
+    Explain,
 };
 
 /// Базовый узел инструкции.
@@ -235,7 +285,7 @@ struct InsertStmt final : Statement {
     std::vector<std::vector<ExprPtr>> rows;        ///< значения строк
 };
 
-/// `SELECT ... [FROM ...] [WHERE ...]`.
+/// `SELECT ... [FROM ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
 struct SelectStmt final : Statement {
     /// Вид инструкции.
     [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Select; }
@@ -246,6 +296,45 @@ struct SelectStmt final : Statement {
     std::string from_table;
     std::string from_alias;
     ExprPtr where;
+    std::vector<OrderByItem> order_by;
+    bool has_limit = false;
+    std::int64_t limit = 0;
+    bool has_offset = false;
+    std::int64_t offset = 0;
+};
+
+/// Одно присваивание в UPDATE: `колонка = выражение`.
+struct UpdateAssignment {
+    std::string column;
+    ExprPtr value;
+    Position pos;
+};
+
+/// `UPDATE table SET ... [WHERE ...]`.
+struct UpdateStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Update; }
+
+    std::string table;
+    std::vector<UpdateAssignment> assignments;
+    ExprPtr where;
+};
+
+/// `DELETE FROM table [WHERE ...]`.
+struct DeleteStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Delete; }
+
+    std::string table;
+    ExprPtr where;
+};
+
+/// `EXPLAIN <инструкция>`.
+struct ExplainStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Explain; }
+
+    StatementPtr statement;
 };
 
 }  // namespace minidb::sql

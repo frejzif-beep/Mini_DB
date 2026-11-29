@@ -44,6 +44,10 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Like: return "Like";
         case TokenType::Between: return "Between";
         case TokenType::In: return "In";
+        case TokenType::Update: return "Update";
+        case TokenType::Set: return "Set";
+        case TokenType::Delete: return "Delete";
+        case TokenType::Explain: return "Explain";
         case TokenType::Order: return "Order";
         case TokenType::By: return "By";
         case TokenType::Asc: return "Asc";

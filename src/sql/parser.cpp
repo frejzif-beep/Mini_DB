@@ -65,8 +65,10 @@ Result<std::vector<StatementPtr>> Parser::parse_script(std::string_view source) 
 Result<StatementPtr> Parser::parse_statement() {
     const Token& first = peek();
     if (first.type == TokenType::End) {
-        return error_at(first,
-                        "пустой запрос: ожидалось CREATE, DROP, DESCRIBE, INSERT или SELECT");
+        return error_at(
+            first,
+            "пустой запрос: ожидалось CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE "
+            "или EXPLAIN");
     }
 
     if (match(TokenType::Create)) {
@@ -109,8 +111,33 @@ Result<StatementPtr> Parser::parse_statement() {
         result.value()->pos = first.pos;
         return result;
     }
+    if (match(TokenType::Update)) {
+        auto result = parse_update();
+        if (!result.ok()) {
+            return result.status();
+        }
+        result.value()->pos = first.pos;
+        return result;
+    }
+    if (match(TokenType::Delete)) {
+        auto result = parse_delete();
+        if (!result.ok()) {
+            return result.status();
+        }
+        result.value()->pos = first.pos;
+        return result;
+    }
+    if (match(TokenType::Explain)) {
+        auto result = parse_explain();
+        if (!result.ok()) {
+            return result.status();
+        }
+        result.value()->pos = first.pos;
+        return result;
+    }
 
-    return unexpected(first, "CREATE, DROP, DESCRIBE, INSERT или SELECT");
+    return unexpected(first,
+                      "CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE или EXPLAIN");
 }
 
 /// Разобрать CREATE TABLE.
@@ -420,6 +447,101 @@ Result<StatementPtr> Parser::parse_insert() {
     return StatementPtr(std::move(statement));
 }
 
+/// Разобрать UPDATE.
+Result<StatementPtr> Parser::parse_update() {
+    auto table_token = expect(TokenType::Identifier, "имя таблицы после UPDATE");
+    if (!table_token.ok()) {
+        return table_token.status();
+    }
+
+    auto set_token = expect(TokenType::Set, "SET после имени таблицы");
+    if (!set_token.ok()) {
+        return set_token.status();
+    }
+
+    auto statement = std::make_unique<UpdateStmt>();
+    statement->table = table_token.value()->text;
+
+    while (true) {
+        auto column = expect(TokenType::Identifier, "имя колонки в SET");
+        if (!column.ok()) {
+            return column.status();
+        }
+        auto equals = expect(TokenType::Eq, "'=' после имени колонки");
+        if (!equals.ok()) {
+            return equals.status();
+        }
+        auto value = parse_expression();
+        if (!value.ok()) {
+            return value.status();
+        }
+
+        UpdateAssignment assignment;
+        assignment.column = column.value()->text;
+        assignment.pos = column.value()->pos;
+        assignment.value = std::move(value).value();
+        statement->assignments.push_back(std::move(assignment));
+
+        if (!match(TokenType::Comma)) {
+            break;
+        }
+    }
+
+    if (match(TokenType::Where)) {
+        auto where = parse_expression();
+        if (!where.ok()) {
+            return where.status();
+        }
+        statement->where = std::move(where).value();
+    }
+
+    auto semicolon = expect(TokenType::Semicolon, "';' в конце запроса");
+    if (!semicolon.ok()) {
+        return semicolon.status();
+    }
+    return StatementPtr(std::move(statement));
+}
+
+/// Разобрать DELETE.
+Result<StatementPtr> Parser::parse_delete() {
+    auto from = expect(TokenType::From, "FROM после DELETE");
+    if (!from.ok()) {
+        return from.status();
+    }
+    auto table_token = expect(TokenType::Identifier, "имя таблицы после FROM");
+    if (!table_token.ok()) {
+        return table_token.status();
+    }
+
+    auto statement = std::make_unique<DeleteStmt>();
+    statement->table = table_token.value()->text;
+
+    if (match(TokenType::Where)) {
+        auto where = parse_expression();
+        if (!where.ok()) {
+            return where.status();
+        }
+        statement->where = std::move(where).value();
+    }
+
+    auto semicolon = expect(TokenType::Semicolon, "';' в конце запроса");
+    if (!semicolon.ok()) {
+        return semicolon.status();
+    }
+    return StatementPtr(std::move(statement));
+}
+
+/// Разобрать EXPLAIN.
+Result<StatementPtr> Parser::parse_explain() {
+    auto inner = parse_statement();
+    if (!inner.ok()) {
+        return inner.status();
+    }
+    auto statement = std::make_unique<ExplainStmt>();
+    statement->statement = std::move(inner).value();
+    return StatementPtr(std::move(statement));
+}
+
 /// Разобрать SELECT (базовый: список выражений, FROM, WHERE).
 Result<StatementPtr> Parser::parse_select() {
     auto statement = std::make_unique<SelectStmt>();
@@ -460,11 +582,77 @@ Result<StatementPtr> Parser::parse_select() {
         statement->where = std::move(where).value();
     }
 
+    const Status tail = parse_select_tail(*statement);
+    if (!tail.ok()) {
+        return tail;
+    }
+    return StatementPtr(std::move(statement));
+}
+
+/// Разобрать ORDER BY, LIMIT и OFFSET после SELECT.
+Status Parser::parse_select_tail(SelectStmt& statement) {
+    if (match(TokenType::Order)) {
+        auto by = expect(TokenType::By, "BY после ORDER");
+        if (!by.ok()) {
+            return by.status();
+        }
+        while (true) {
+            auto expression = parse_expression();
+            if (!expression.ok()) {
+                return expression.status();
+            }
+
+            OrderByItem item;
+            item.expr = std::move(expression).value();
+            item.pos = item.expr->pos;
+            if (match(TokenType::Desc)) {
+                item.descending = true;
+            } else {
+                match(TokenType::Asc);
+            }
+            statement.order_by.push_back(std::move(item));
+
+            if (!match(TokenType::Comma)) {
+                break;
+            }
+        }
+    }
+
+    auto parse_count = [&](const char* clause, bool& has_value, std::int64_t& value) -> Status {
+        auto token = expect(TokenType::Integer, std::format("целое число после {}", clause));
+        if (!token.ok()) {
+            return token.status();
+        }
+        const std::string& text = token.value()->text;
+        std::int64_t parsed = 0;
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || parsed < 0) {
+            return error_at(*token.value(),
+                            std::format("{} должно быть неотрицательным целым числом", clause));
+        }
+        has_value = true;
+        value = parsed;
+        return Status::success();
+    };
+
+    if (match(TokenType::Limit)) {
+        const Status parsed = parse_count("LIMIT", statement.has_limit, statement.limit);
+        if (!parsed.ok()) {
+            return parsed;
+        }
+    }
+    if (match(TokenType::Offset)) {
+        const Status parsed = parse_count("OFFSET", statement.has_offset, statement.offset);
+        if (!parsed.ok()) {
+            return parsed;
+        }
+    }
+
     auto semicolon = expect(TokenType::Semicolon, "';' в конце запроса");
     if (!semicolon.ok()) {
         return semicolon.status();
     }
-    return StatementPtr(std::move(statement));
+    return Status::success();
 }
 
 /// Разобрать элемент списка SELECT.
@@ -598,17 +786,61 @@ Result<ExprPtr> Parser::parse_comparison() {
         return ExprPtr(std::make_unique<IsNullExpr>(std::move(left).value(), negated, pos));
     }
 
+    const Position pos = left.value()->pos;
+
     if (match(TokenType::Not)) {
-        if (!match(TokenType::Like)) {
-            return error_at(peek(), "после NOT ожидалось LIKE");
+        if (match(TokenType::Like)) {
+            auto right = parse_additive();
+            if (!right.ok()) {
+                return right.status();
+            }
+            return ExprPtr(std::make_unique<BinaryExpr>(BinaryExpr::Op::NotLike,
+                                                        std::move(left).value(),
+                                                        std::move(right).value(), pos));
         }
-        auto right = parse_additive();
-        if (!right.ok()) {
-            return right.status();
+        if (match(TokenType::In)) {
+            auto open = expect(TokenType::LParen, "'(' после IN");
+            if (!open.ok()) {
+                return open.status();
+            }
+            std::vector<ExprPtr> values;
+            if (!check(TokenType::RParen)) {
+                while (true) {
+                    auto value = parse_expression();
+                    if (!value.ok()) {
+                        return value.status();
+                    }
+                    values.push_back(std::move(value).value());
+                    if (!match(TokenType::Comma)) {
+                        break;
+                    }
+                }
+            }
+            auto close = expect(TokenType::RParen, "')' после IN");
+            if (!close.ok()) {
+                return close.status();
+            }
+            return ExprPtr(std::make_unique<InExpr>(std::move(left).value(), std::move(values),
+                                                    true, pos));
         }
-        const Position pos = left.value()->pos;
-        return ExprPtr(std::make_unique<BinaryExpr>(BinaryExpr::Op::Like, std::move(left).value(),
-                                                    std::move(right).value(), pos));
+        if (match(TokenType::Between)) {
+            auto low = parse_additive();
+            if (!low.ok()) {
+                return low.status();
+            }
+            auto and_token = expect(TokenType::And, "AND в BETWEEN");
+            if (!and_token.ok()) {
+                return and_token.status();
+            }
+            auto high = parse_additive();
+            if (!high.ok()) {
+                return high.status();
+            }
+            return ExprPtr(std::make_unique<BetweenExpr>(std::move(left).value(),
+                                                         std::move(low).value(),
+                                                         std::move(high).value(), true, pos));
+        }
+        return error_at(peek(), "после NOT ожидалось LIKE, IN или BETWEEN");
     }
 
     if (match(TokenType::Like)) {
@@ -616,9 +848,52 @@ Result<ExprPtr> Parser::parse_comparison() {
         if (!right.ok()) {
             return right.status();
         }
-        const Position pos = left.value()->pos;
         return ExprPtr(std::make_unique<BinaryExpr>(BinaryExpr::Op::Like, std::move(left).value(),
                                                     std::move(right).value(), pos));
+    }
+
+    if (match(TokenType::In)) {
+        auto open = expect(TokenType::LParen, "'(' после IN");
+        if (!open.ok()) {
+            return open.status();
+        }
+        std::vector<ExprPtr> values;
+        if (!check(TokenType::RParen)) {
+            while (true) {
+                auto value = parse_expression();
+                if (!value.ok()) {
+                    return value.status();
+                }
+                values.push_back(std::move(value).value());
+                if (!match(TokenType::Comma)) {
+                    break;
+                }
+            }
+        }
+        auto close = expect(TokenType::RParen, "')' после IN");
+        if (!close.ok()) {
+            return close.status();
+        }
+        return ExprPtr(
+            std::make_unique<InExpr>(std::move(left).value(), std::move(values), false, pos));
+    }
+
+    if (match(TokenType::Between)) {
+        auto low = parse_additive();
+        if (!low.ok()) {
+            return low.status();
+        }
+        auto and_token = expect(TokenType::And, "AND в BETWEEN");
+        if (!and_token.ok()) {
+            return and_token.status();
+        }
+        auto high = parse_additive();
+        if (!high.ok()) {
+            return high.status();
+        }
+        return ExprPtr(std::make_unique<BetweenExpr>(std::move(left).value(),
+                                                     std::move(low).value(),
+                                                     std::move(high).value(), false, pos));
     }
 
     return std::move(left).value();

@@ -47,8 +47,20 @@ private:
     /// Разобрать INSERT.
     [[nodiscard]] Result<StatementPtr> parse_insert();
 
+    /// Разобрать UPDATE.
+    [[nodiscard]] Result<StatementPtr> parse_update();
+
+    /// Разобрать DELETE.
+    [[nodiscard]] Result<StatementPtr> parse_delete();
+
+    /// Разобрать EXPLAIN.
+    [[nodiscard]] Result<StatementPtr> parse_explain();
+
     /// Разобрать SELECT.
     [[nodiscard]] Result<StatementPtr> parse_select();
+
+    /// Разобрать хвост SELECT: ORDER BY, LIMIT, OFFSET.
+    [[nodiscard]] Status parse_select_tail(SelectStmt& statement);
 
     /// Разобрать список элементов SELECT.
     [[nodiscard]] Result<SelectItem> parse_select_item();
