@@ -6,6 +6,7 @@
 
 #include "minidb/cli/repl.hpp"
 
+#include "minidb/common/string_utils.hpp"
 #include "minidb/exec/table_printer.hpp"
 #include "minidb/sql/ast.hpp"
 #include "minidb/sql/parser.hpp"
@@ -188,13 +189,16 @@ void Repl::print_help() const {
                  "  .read <файл>       выполнить SQL-скрипт\n"
                  "  .tables            список таблиц\n"
                  "  .schema [таблица]  DDL таблицы (всех — без аргумента)\n"
+                 "  .stats             статистика БД, кэша и последнего запроса\n"
+                 "  .explain on|off    показывать план перед SELECT\n"
                  "  .quit | .exit      выход\n\n"
                  "SQL, который уже работает:\n"
                  "  CREATE TABLE ...;  DROP TABLE ...;  DESCRIBE ...;\n"
                  "  INSERT INTO ... VALUES (...);\n"
-                 "  SELECT * FROM t;  SELECT id, name FROM t;\n"
-                 "  SELECT COUNT(*) FROM t;\n"
-                 "WHERE, ORDER BY, UPDATE и DELETE появятся на этапе 4.\n";
+                 "  SELECT ... FROM t [WHERE ...] [ORDER BY ...] [LIMIT ...];\n"
+                 "  UPDATE t SET ... [WHERE ...];  DELETE FROM t [WHERE ...];\n"
+                 "  SELECT COUNT(*) FROM t;  EXPLAIN SELECT ...;\n"
+                 "GROUP BY, JOIN и индексы появятся на этапах 5–6.\n";
 }
 
 /// История запросов сессии.
@@ -266,6 +270,31 @@ void Repl::print_schema(std::string_view table) const {
     }
 }
 
+/// Статистика БД и последнего запроса.
+void Repl::print_stats() const {
+    if (!database_) {
+        std::cout << "База не открыта.\n";
+        return;
+    }
+
+    const exec::DatabaseStats stats = database_->stats();
+    const std::uint64_t accesses = stats.hits + stats.misses;
+    const double hit_rate =
+        accesses == 0 ? 0.0 : 100.0 * static_cast<double>(stats.hits) / static_cast<double>(accesses);
+
+    std::cout << std::format("БД:               {}  ({} страниц)\n", database_->path(),
+                             stats.page_count);
+    std::cout << std::format(
+        "Буферный пул:     {} стр., в кэше {}, грязных {}, hit rate {:.1f}%\n", stats.pool_size,
+        stats.pages_in_cache, stats.dirty_pages, hit_rate);
+    std::cout << std::format(
+        "Последний запрос: {:.3f} c, страниц {}, строк {}\n", stats.last_query_seconds,
+        stats.last_pages_read, stats.last_rows);
+    if (!stats.last_plan.empty()) {
+        std::cout << "План:             " << stats.last_plan << '\n';
+    }
+}
+
 /// Сообщение об ошибке (красное, если цвет включён).
 void Repl::print_error(const Status& status) const {
     const std::string text = status.to_string();
@@ -323,6 +352,29 @@ bool Repl::handle_meta_command(std::string_view command) {
     }
     if (word == ".schema") {
         print_schema(argument);
+        return true;
+    }
+    if (word == ".stats") {
+        print_stats();
+        return true;
+    }
+    if (word == ".explain") {
+        if (argument.empty()) {
+            std::cout << "Показ плана: " << (explain_on_ ? "включён" : "выключен") << '\n';
+            return true;
+        }
+        if (iequals(argument, "on")) {
+            explain_on_ = true;
+            std::cout << "Показ плана: включён\n";
+            return true;
+        }
+        if (iequals(argument, "off")) {
+            explain_on_ = false;
+            std::cout << "Показ плана: выключен\n";
+            return true;
+        }
+        print_error(Status::error(StatusCode::InvalidArgument,
+                                  "использование: .explain on|off"));
         return true;
     }
 
@@ -383,8 +435,42 @@ bool Repl::execute_statement_text(std::string_view statement) {
             return true;
         }
 
+        case sql::StatementKind::Update: {
+            const auto& update = static_cast<const sql::UpdateStmt&>(parsed_statement);
+            auto result = database_->execute_update(update);
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!result.ok()) {
+                print_error(result.status());
+                return false;
+            }
+            print_ok(result.value().summary, seconds);
+            return true;
+        }
+
+        case sql::StatementKind::Delete: {
+            const auto& remove = static_cast<const sql::DeleteStmt&>(parsed_statement);
+            auto result = database_->execute_delete(remove);
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!result.ok()) {
+                print_error(result.status());
+                return false;
+            }
+            print_ok(result.value().summary, seconds);
+            return true;
+        }
+
         case sql::StatementKind::Select: {
             const auto& select = static_cast<const sql::SelectStmt&>(parsed_statement);
+            if (explain_on_) {
+                auto plan = database_->explain(select);
+                if (!plan.ok()) {
+                    print_error(plan.status());
+                    return false;
+                }
+                std::cout << plan.value();
+            }
             auto result = database_->execute_select(select);
             const double seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -394,6 +480,24 @@ bool Repl::execute_statement_text(std::string_view statement) {
             }
             std::cout << format::format_table(result.value().headers, result.value().rows);
             print_ok(result.value().summary, seconds);
+            return true;
+        }
+
+        case sql::StatementKind::Explain: {
+            const auto& explain = static_cast<const sql::ExplainStmt&>(parsed_statement);
+            if (explain.statement == nullptr) {
+                print_error(Status::error(StatusCode::Internal, "EXPLAIN без инструкции"));
+                return false;
+            }
+            auto plan = database_->explain(*explain.statement);
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!plan.ok()) {
+                print_error(plan.status());
+                return false;
+            }
+            std::cout << plan.value();
+            print_ok("EXPLAIN", seconds);
             return true;
         }
     }

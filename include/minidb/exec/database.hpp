@@ -52,11 +52,23 @@ public:
     /// Выполнить INSERT; строки предварительно проверяются и кодируются.
     [[nodiscard]] Result<exec::InsertResult> execute_insert(const sql::InsertStmt& statement);
 
-    /// Выполнить SELECT (список колонок, `*`, COUNT).
+    /// Выполнить SELECT (WHERE, ORDER BY, LIMIT/OFFSET, DISTINCT, COUNT).
     [[nodiscard]] Result<exec::SelectResult> execute_select(const sql::SelectStmt& statement);
+
+    /// Выполнить UPDATE с необязательным WHERE.
+    [[nodiscard]] Result<exec::UpdateResult> execute_update(const sql::UpdateStmt& statement);
+
+    /// Выполнить DELETE с необязательным WHERE.
+    [[nodiscard]] Result<exec::DeleteResult> execute_delete(const sql::DeleteStmt& statement);
+
+    /// Построить упрощённый план выполнения для EXPLAIN.
+    [[nodiscard]] Result<std::string> explain(const sql::Statement& statement);
 
     /// Число живых строк таблицы.
     [[nodiscard]] Result<std::uint64_t> row_count(std::string_view table) const;
+
+    /// Статистика БД и последнего запроса.
+    [[nodiscard]] exec::DatabaseStats stats() const;
 
     /// Сохранить каталог в системные страницы.
     [[nodiscard]] Status save_catalog();
@@ -96,11 +108,23 @@ private:
         const Schema& schema, const std::vector<std::size_t>& targets,
         const std::vector<sql::ExprPtr>& expressions) const;
 
+    /// Привести значения строки к типам схемы и проверить ограничения.
+    [[nodiscard]] Result<std::vector<Value>> validate_row(const Schema& schema,
+                                                          std::vector<Value> values) const;
+
+    /// Запомнить параметры последнего запроса для `.stats`.
+    void record_query(double seconds, std::uint32_t pages_read, std::uint64_t rows,
+                      std::string plan);
+
     std::unique_ptr<DiskManager> disk_;
     std::unique_ptr<BufferPoolManager> buffer_pool_;
     Catalog catalog_;
     std::unordered_map<std::string, std::unique_ptr<TableHeap>> heaps_;
     bool catalog_dirty_ = false;
+    double last_query_seconds_ = 0.0;
+    std::uint32_t last_pages_read_ = 0;
+    std::uint64_t last_rows_ = 0;
+    std::string last_plan_;
 };
 
 }  // namespace minidb

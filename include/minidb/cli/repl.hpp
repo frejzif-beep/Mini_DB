@@ -69,6 +69,9 @@ private:
     /// Напечатать схему одной таблицы или всех (.schema).
     void print_schema(std::string_view table) const;
 
+    /// Напечатать статистику БД и последнего запроса (.stats).
+    void print_stats() const;
+
     /// Выполнить одну инструкцию и напечатать итог.
     bool execute_statement_text(std::string_view statement);
 
@@ -81,6 +84,7 @@ private:
     ReplOptions options_;
     std::vector<std::string> history_;
     std::unique_ptr<Database> database_;
+    bool explain_on_ = false;
 };
 
 }  // namespace minidb::cli

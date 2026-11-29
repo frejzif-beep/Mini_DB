@@ -1,26 +1,42 @@
 // MiniDB — реализация базы данных
 //
-//  Открытие файла, загрузка каталога из системных страниц, выполнение DDL,
-//  INSERT и SELECT через TableHeap. Каталог сохраняется после DDL и при
-//  закрытии; INSERT сначала проверяет и кодирует все строки, затем пишет их.
+//  Открытие файла, каталог на диске, DDL, INSERT, SELECT с WHERE/ORDER BY/
+//  LIMIT/DISTINCT, UPDATE и DELETE. SELECT выполняется конвейером:
+//  SeqScan -> Filter -> Project -> Distinct -> Sort -> Limit/Offset.
+//  Каталог сохраняется после DDL и при закрытии; страницы DROP TABLE
+//  возвращаются в free list.
 
 #include "minidb/exec/database.hpp"
 
 #include "minidb/common/byte_io.hpp"
 #include "minidb/common/logging.hpp"
 #include "minidb/common/string_utils.hpp"
+#include "minidb/exec/binder.hpp"
 #include "minidb/exec/constant_evaluator.hpp"
+#include "minidb/exec/expression_evaluator.hpp"
+#include "minidb/storage/slotted_page.hpp"
 #include "minidb/storage/tuple_codec.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace minidb {
 namespace {
+
+using exec::Binder;
+using exec::Row;
+using exec::RowContext;
+using exec::evaluate_expression;
+using exec::evaluate_truth;
+using exec::format_expression;
 
 /// Размер буферного пула по умолчанию.
 constexpr std::size_t kDefaultBufferPoolBytes = 64ull * 1024ull * 1024ull;
@@ -44,11 +60,126 @@ struct CountSpec {
     std::string header;
 };
 
-/// Выходная колонка обычного SELECT.
+/// Выходная колонка SELECT.
 struct OutputColumn {
-    std::size_t column = 0;
+    const sql::Expr* expression = nullptr;
+    std::optional<std::size_t> column;
     std::string header;
 };
+
+/// Ключ сортировки.
+struct SortKey {
+    const sql::Expr* expression = nullptr;
+    bool descending = false;
+};
+
+/// Строка после проекции вместе с ключами сортировки.
+struct ProjectedRow {
+    Row values;
+    std::vector<Value> sort_keys;
+};
+
+/// Прочитать строку из закодированного кортежа.
+Result<Row> decode_row(const Schema& schema, std::span<const std::uint8_t> data) {
+    return TupleCodec::decode(schema, data);
+}
+
+/// Проверить, проходит ли строка WHERE (NULL считается ложью).
+Result<bool> matches_where(const sql::Expr* where, const Row& row, const RowContext& context) {
+    if (where == nullptr) {
+        return true;
+    }
+    auto truth = evaluate_truth(*where, row, context);
+    if (!truth.ok()) {
+        return truth.status();
+    }
+    return truth.value().has_value() && *truth.value();
+}
+
+/// Уникальный ключ строки для DISTINCT.
+std::string row_key(const Row& row) {
+    std::string key;
+    for (const Value& value : row) {
+        const std::string text = value.to_string();
+        key += static_cast<char>('0' + static_cast<int>(value.type()));
+        key += ':';
+        key += std::to_string(text.size());
+        key += ':';
+        key += text;
+        key += ';';
+    }
+    return key;
+}
+
+/// Сравнить значения для ORDER BY.
+int compare_sort_values(const Value& left, const Value& right) {
+    const auto ordering = left.total_order(right);
+    if (ordering < 0) {
+        return -1;
+    }
+    if (ordering > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/// Заголовок элемента SELECT.
+std::string select_header(const sql::SelectItem& item) {
+    if (!item.alias.empty()) {
+        return item.alias;
+    }
+    if (item.star) {
+        return "*";
+    }
+    return item.expr != nullptr ? format_expression(*item.expr) : "?";
+}
+
+/// Строка плана с отступом.
+std::string plan_line(std::size_t level, std::string_view text) {
+    std::string result;
+    if (level > 0) {
+        result.append((level - 1) * 3, ' ');
+        result += "└─ ";
+    }
+    result += text;
+    result += '\n';
+    return result;
+}
+
+/// Описание ORDER BY для EXPLAIN.
+std::string order_by_text(const std::vector<sql::OrderByItem>& items) {
+    std::string text = "Sort (";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) {
+            text += ", ";
+        }
+        text += format_expression(*items[i].expr);
+        text += items[i].descending ? " DESC" : " ASC";
+    }
+    text += ')';
+    return text;
+}
+
+/// Применить OFFSET/LIMIT к вектору строк.
+template <typename T>
+void apply_limit_offset(std::vector<T>& rows, bool has_limit, std::int64_t limit,
+                        bool has_offset, std::int64_t offset) {
+    const std::size_t skip =
+        has_offset ? static_cast<std::size_t>(std::max<std::int64_t>(0, offset)) : 0;
+    if (skip >= rows.size()) {
+        rows.clear();
+        return;
+    }
+    if (skip > 0) {
+        rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(skip));
+    }
+    if (has_limit) {
+        const std::size_t keep = static_cast<std::size_t>(std::max<std::int64_t>(0, limit));
+        if (rows.size() > keep) {
+            rows.resize(keep);
+        }
+    }
+}
 
 }  // namespace
 
@@ -281,47 +412,134 @@ const TableHeap* Database::find_heap(std::string_view name) const {
     return found == heaps_.end() ? nullptr : found->second.get();
 }
 
+/// Запомнить параметры последнего запроса.
+void Database::record_query(double seconds, std::uint32_t pages_read, std::uint64_t rows,
+                            std::string plan) {
+    last_query_seconds_ = seconds;
+    last_pages_read_ = pages_read;
+    last_rows_ = rows;
+    last_plan_ = std::move(plan);
+}
+
 /// Выполнить DDL.
 Result<exec::DdlResult> Database::execute_ddl(const sql::Statement& statement) {
+    if (statement.kind() == sql::StatementKind::DropTable) {
+        const auto& drop = static_cast<const sql::DropTableStmt&>(statement);
+        auto table = catalog_.find_table(drop.table);
+        if (!table.ok()) {
+            return table.status();
+        }
+
+        std::vector<std::uint32_t> pages;
+        auto heap = table_heap(drop.table);
+        if (heap.ok()) {
+            auto ids = heap.value()->page_ids();
+            if (!ids.ok()) {
+                return ids.status();
+            }
+            pages = std::move(ids).value();
+        }
+
+        auto result = exec::execute_ddl(catalog_, statement);
+        if (!result.ok()) {
+            return result.status();
+        }
+        for (const std::uint32_t page_id : pages) {
+            const Status deleted = buffer_pool_->delete_page(page_id);
+            if (!deleted.ok()) {
+                return deleted;
+            }
+        }
+        heaps_.erase(table_key(drop.table));
+        catalog_dirty_ = true;
+
+        const Status saved = save_catalog();
+        if (!saved.ok()) {
+            return saved;
+        }
+        return result;
+    }
+
     auto result = exec::execute_ddl(catalog_, statement);
     if (!result.ok()) {
         return result.status();
     }
 
-    switch (statement.kind()) {
-        case sql::StatementKind::CreateTable: {
-            const auto& create = static_cast<const sql::CreateTableStmt&>(statement);
-            auto table = catalog_.find_table(create.table);
-            if (!table.ok()) {
-                return table.status();
-            }
-            auto heap = std::make_unique<TableHeap>(*buffer_pool_, table.value()->first_page_id);
-            if (!heap->init_status().ok()) {
-                return heap->init_status();
-            }
-            heaps_[table_key(table.value()->name)] = std::move(heap);
-            catalog_dirty_ = true;
-            break;
+    if (statement.kind() == sql::StatementKind::CreateTable) {
+        const auto& create = static_cast<const sql::CreateTableStmt&>(statement);
+        auto table = catalog_.find_table(create.table);
+        if (!table.ok()) {
+            return table.status();
         }
-        case sql::StatementKind::DropTable: {
-            const auto& drop = static_cast<const sql::DropTableStmt&>(statement);
-            heaps_.erase(table_key(drop.table));
-            catalog_dirty_ = true;
-            break;
-        }
-        case sql::StatementKind::DescribeTable:
-        case sql::StatementKind::Insert:
-        case sql::StatementKind::Select:
-            break;
-    }
 
-    if (catalog_dirty_) {
+        std::uint32_t first_page = kInvalidPageId;
+        auto page = buffer_pool_->new_page(first_page);
+        if (!page.ok()) {
+            return page.status();
+        }
+        SlottedPage slotted(*page.value());
+        slotted.init(PageType::TableData, first_page);
+        const Status unpinned = buffer_pool_->unpin_page(first_page, true);
+        if (!unpinned.ok()) {
+            return unpinned;
+        }
+
+        const Status assigned = catalog_.set_first_page_id(table.value()->name, first_page);
+        if (!assigned.ok()) {
+            return assigned;
+        }
+        auto heap = std::make_unique<TableHeap>(*buffer_pool_, first_page);
+        if (!heap->init_status().ok()) {
+            return heap->init_status();
+        }
+        heaps_[table_key(table.value()->name)] = std::move(heap);
+        catalog_dirty_ = true;
+
         const Status saved = save_catalog();
         if (!saved.ok()) {
             return saved;
         }
     }
+
     return result;
+}
+
+/// Привести значения строки к типам схемы и проверить ограничения.
+Result<std::vector<Value>> Database::validate_row(const Schema& schema,
+                                                  std::vector<Value> values) const {
+    if (values.size() != schema.size()) {
+        return Status::error(StatusCode::InvalidArgument,
+                             std::format("ожидалось {} значений, получено {}", schema.size(),
+                                         values.size()));
+    }
+
+    for (std::size_t i = 0; i < schema.size(); ++i) {
+        const Column& column = schema.at(i);
+        if (values[i].is_null()) {
+            if (!column.accepts_null()) {
+                return Status::error(
+                    StatusCode::NullConstraintViolation,
+                    std::format("колонка \"{}\" не может быть NULL", column.name));
+            }
+            continue;
+        }
+
+        auto cast = values[i].cast_to(column.type);
+        if (!cast.ok()) {
+            return Status::error(
+                StatusCode::TypeMismatch,
+                std::format("колонка \"{}\": {}", column.name, cast.status().message()));
+        }
+        if (column.type == TypeId::Varchar &&
+            utf8_length(cast.value().as_varchar()) > column.varchar_length) {
+            return Status::error(
+                StatusCode::ConstraintViolation,
+                std::format("значение колонки \"{}\" длиннее VARCHAR({})", column.name,
+                            column.varchar_length));
+        }
+        values[i] = std::move(cast).value();
+    }
+    return values;
 }
 
 /// Проверить и закодировать одну строку INSERT.
@@ -351,37 +569,19 @@ Result<std::vector<std::uint8_t>> Database::prepare_row(
         if (!provided[i] && column.has_default) {
             values[i] = column.default_value;
         }
-
-        if (values[i].is_null()) {
-            if (!column.accepts_null()) {
-                return Status::error(
-                    StatusCode::NullConstraintViolation,
-                    std::format("колонка \"{}\" не может быть NULL", column.name));
-            }
-            continue;
-        }
-
-        auto cast = values[i].cast_to(column.type);
-        if (!cast.ok()) {
-            return Status::error(
-                StatusCode::TypeMismatch,
-                std::format("колонка \"{}\": {}", column.name, cast.status().message()));
-        }
-        if (column.type == TypeId::Varchar &&
-            utf8_length(cast.value().as_varchar()) > column.varchar_length) {
-            return Status::error(
-                StatusCode::ConstraintViolation,
-                std::format("значение колонки \"{}\" длиннее VARCHAR({})", column.name,
-                            column.varchar_length));
-        }
-        values[i] = std::move(cast).value();
     }
 
-    return TupleCodec::encode(schema, values);
+    auto validated = validate_row(schema, std::move(values));
+    if (!validated.ok()) {
+        return validated.status();
+    }
+    return TupleCodec::encode(schema, validated.value());
 }
 
 /// Выполнить INSERT.
 Result<exec::InsertResult> Database::execute_insert(const sql::InsertStmt& statement) {
+    const auto start = std::chrono::steady_clock::now();
+
     auto table = catalog_.find_table(statement.table);
     if (!table.ok()) {
         return table.status();
@@ -448,40 +648,90 @@ Result<exec::InsertResult> Database::execute_insert(const sql::InsertStmt& state
         catalog_dirty_ = true;
     }
 
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    record_query(seconds, 0, inserted, std::format("Insert {} ({})", name, inserted));
+
     return exec::InsertResult{inserted, std::format("INSERT {}  ·  строк вставлено {}", name,
                                                     inserted)};
 }
 
 /// Выполнить SELECT.
 Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& statement) {
-    if (statement.distinct) {
-        return Status::error(StatusCode::NotImplemented,
-                             "DISTINCT появится на этапе 4");
-    }
+    const auto start = std::chrono::steady_clock::now();
 
     if (!statement.has_from) {
+        Schema empty_schema;
+        RowContext context{&empty_schema, "", ""};
+
+        if (statement.where != nullptr) {
+            const Status bound = Binder::bind_where(statement.where.get(), context);
+            if (!bound.ok()) {
+                return bound;
+            }
+        }
+        if (statement.distinct) {
+            return Status::error(StatusCode::NotImplemented,
+                                 "DISTINCT без FROM не поддерживается");
+        }
+
+        Row row;
         exec::SelectResult result;
-        std::vector<Value> row;
+        if (statement.where != nullptr) {
+            auto matched = matches_where(statement.where.get(), row, context);
+            if (!matched.ok()) {
+                return matched.status();
+            }
+            if (!matched.value()) {
+                result.summary = "SELECT  ·  0 строк  ·  без FROM";
+                record_query(0.0, 0, 0, result.summary);
+                return result;
+            }
+        }
+
         for (const sql::SelectItem& item : statement.items) {
             if (item.star || item.expr == nullptr) {
                 return Status::error(StatusCode::InvalidArgument,
                                      "SELECT * требует FROM");
             }
-            auto value = exec::evaluate_constant(*item.expr);
+            const Status bound = Binder::bind_expression(*item.expr, context);
+            if (!bound.ok()) {
+                return bound;
+            }
+            auto value = evaluate_expression(*item.expr, row, context);
             if (!value.ok()) {
                 return value.status();
             }
             row.push_back(std::move(value).value());
-            result.headers.push_back(item.alias.empty() ? std::string{"expr"} : item.alias);
+            result.headers.push_back(select_header(item));
         }
-        result.rows.push_back(std::move(row));
-        result.summary = "SELECT  ·  1 строка  ·  без FROM";
-        return result;
-    }
 
-    if (statement.where != nullptr) {
-        return Status::error(StatusCode::NotImplemented,
-                             "WHERE появится на этапе 4");
+        std::vector<ProjectedRow> projected;
+        projected.push_back(ProjectedRow{std::move(row), {}});
+        if (!statement.order_by.empty()) {
+            for (const sql::OrderByItem& item : statement.order_by) {
+                const Status bound = Binder::bind_expression(*item.expr, context);
+                if (!bound.ok()) {
+                    return bound;
+                }
+                auto key = evaluate_expression(*item.expr, projected[0].values, context);
+                if (!key.ok()) {
+                    return key.status();
+                }
+                projected[0].sort_keys.push_back(std::move(key).value());
+            }
+        }
+        apply_limit_offset(projected, statement.has_limit, statement.limit, statement.has_offset,
+                           statement.offset);
+
+        if (!projected.empty()) {
+            result.rows.push_back(std::move(projected[0].values));
+        }
+        result.summary = "SELECT  ·  1 строка  ·  без FROM";
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        record_query(seconds, 0, result.rows.size(), result.summary);
+        return result;
     }
 
     auto table = catalog_.find_table(statement.from_table);
@@ -494,12 +744,28 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
     }
 
     const Schema& schema = table.value()->schema;
+    RowContext context{&schema, table.value()->name, statement.from_alias};
+
+    const Status where_bound = Binder::bind_where(statement.where.get(), context);
+    if (!where_bound.ok()) {
+        return where_bound;
+    }
+
     const bool has_function = std::any_of(
         statement.items.begin(), statement.items.end(), [](const sql::SelectItem& item) {
             return item.expr != nullptr && item.expr->kind() == sql::ExprKind::FunctionCall;
         });
 
     if (has_function) {
+        if (statement.distinct) {
+            return Status::error(StatusCode::NotImplemented,
+                                 "COUNT(DISTINCT ...) появится позже");
+        }
+        if (!statement.order_by.empty()) {
+            return Status::error(StatusCode::NotImplemented,
+                                 "ORDER BY вместе с COUNT пока не поддерживается");
+        }
+
         std::vector<CountSpec> counts;
         for (const sql::SelectItem& item : statement.items) {
             if (item.expr == nullptr || item.expr->kind() != sql::ExprKind::FunctionCall) {
@@ -510,6 +776,10 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
             if (!iequals(call.name, "COUNT")) {
                 return Status::error(StatusCode::NotImplemented,
                                      std::format("функция {} появится на этапе 6", call.name));
+            }
+            const Status bound = Binder::bind_expression(call, context);
+            if (!bound.ok()) {
+                return bound;
             }
 
             CountSpec spec;
@@ -544,42 +814,61 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
         const bool needs_decode = std::any_of(counts.begin(), counts.end(),
                                               [](const CountSpec& spec) { return !spec.star; });
         std::vector<std::uint64_t> totals(counts.size(), 0);
+        std::uint64_t matched_rows = 0;
 
-        if (!needs_decode) {
-            for (std::uint64_t& total : totals) {
-                total = scan.value().tuples.size();
+        for (const StoredTuple& stored : scan.value().tuples) {
+            auto values = decode_row(schema, stored.data);
+            if (!values.ok()) {
+                return values.status();
             }
-        } else {
-            for (const StoredTuple& stored : scan.value().tuples) {
-                auto values = TupleCodec::decode(schema, stored.data);
-                if (!values.ok()) {
-                    return values.status();
+            auto matched = matches_where(statement.where.get(), values.value(), context);
+            if (!matched.ok()) {
+                return matched.status();
+            }
+            if (!matched.value()) {
+                continue;
+            }
+            ++matched_rows;
+            if (!needs_decode) {
+                for (std::uint64_t& total : totals) {
+                    ++total;
                 }
-                for (std::size_t i = 0; i < counts.size(); ++i) {
-                    if (counts[i].star || !values.value()[counts[i].column].is_null()) {
-                        ++totals[i];
-                    }
+                continue;
+            }
+            for (std::size_t i = 0; i < counts.size(); ++i) {
+                if (counts[i].star || !values.value()[counts[i].column].is_null()) {
+                    ++totals[i];
                 }
             }
         }
 
         exec::SelectResult result;
-        std::vector<Value> row;
+        Row row;
         for (std::size_t i = 0; i < counts.size(); ++i) {
             result.headers.push_back(counts[i].header);
             row.push_back(Value::make_bigint(static_cast<std::int64_t>(totals[i])));
         }
         result.rows.push_back(std::move(row));
-        result.summary = std::format("SELECT  ·  1 строка  ·  SeqScan  ·  страниц: {}",
-                                     scan.value().pages_read);
+
+        std::vector<Row> limited = std::move(result.rows);
+        apply_limit_offset(limited, statement.has_limit, statement.limit, statement.has_offset,
+                           statement.offset);
+        result.rows = std::move(limited);
+        result.summary = std::format("SELECT  ·  строк: {}  ·  SeqScan  ·  страниц: {}",
+                                     result.rows.size(), scan.value().pages_read);
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        record_query(seconds, scan.value().pages_read, matched_rows, result.summary);
         return result;
     }
 
     std::vector<OutputColumn> columns;
+    std::unordered_map<std::string, const sql::Expr*> aliases;
+
     if (statement.items.size() == 1 && statement.items.front().star) {
         columns.reserve(schema.size());
         for (std::size_t i = 0; i < schema.size(); ++i) {
-            columns.push_back(OutputColumn{i, schema.at(i).name});
+            columns.push_back(OutputColumn{nullptr, i, schema.at(i).name});
         }
     } else {
         for (const sql::SelectItem& item : statement.items) {
@@ -587,28 +876,38 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
                 return Status::error(StatusCode::NotImplemented,
                                      "SELECT * нельзя смешивать с другими выражениями");
             }
-            if (item.expr == nullptr || item.expr->kind() != sql::ExprKind::ColumnRef) {
-                return Status::error(StatusCode::NotImplemented,
-                                     "выражения в SELECT появятся на этапе 4");
+            if (item.expr == nullptr) {
+                return Status::error(StatusCode::Internal, "пустое выражение SELECT");
             }
-            const auto& ref = static_cast<const sql::ColumnRefExpr&>(*item.expr);
-            if (!ref.table.empty() && !iequals(ref.table, statement.from_table) &&
-                !iequals(ref.table, statement.from_alias)) {
-                return Status::error(
-                    StatusCode::ColumnNotFound,
-                    std::format("таблица \"{}\" не совпадает с FROM {}", ref.table,
-                                statement.from_table));
+            const Status bound = Binder::bind_expression(*item.expr, context);
+            if (!bound.ok()) {
+                return bound;
             }
-            const auto index = schema.index_of(ref.name);
-            if (!index.has_value()) {
-                return Status::error(
-                    StatusCode::ColumnNotFound,
-                    std::format("колонка \"{}\" не найдена в таблице \"{}\"", ref.name,
-                                table.value()->name));
+            columns.push_back(OutputColumn{item.expr.get(), std::nullopt, select_header(item)});
+            if (!item.alias.empty()) {
+                aliases[to_lower_ascii(item.alias)] = item.expr.get();
             }
-            columns.push_back(OutputColumn{*index, item.alias.empty() ? schema.at(*index).name
-                                                                      : item.alias});
         }
+    }
+
+    std::vector<SortKey> sort_keys;
+    sort_keys.reserve(statement.order_by.size());
+    for (const sql::OrderByItem& item : statement.order_by) {
+        const sql::Expr* expression = item.expr.get();
+        if (item.expr->kind() == sql::ExprKind::ColumnRef) {
+            const auto& reference = static_cast<const sql::ColumnRefExpr&>(*item.expr);
+            if (reference.table.empty()) {
+                const auto found = aliases.find(to_lower_ascii(reference.name));
+                if (found != aliases.end()) {
+                    expression = found->second;
+                }
+            }
+        }
+        const Status bound = Binder::bind_expression(*expression, context);
+        if (!bound.ok()) {
+            return bound;
+        }
+        sort_keys.push_back(SortKey{expression, item.descending});
     }
 
     auto scan = heap.value()->scan();
@@ -616,29 +915,410 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
         return scan.status();
     }
 
+    std::vector<ProjectedRow> projected;
+    projected.reserve(scan.value().tuples.size());
+    std::unordered_set<std::string> seen;
+
+    for (const StoredTuple& stored : scan.value().tuples) {
+        auto source = decode_row(schema, stored.data);
+        if (!source.ok()) {
+            return source.status();
+        }
+        auto matched = matches_where(statement.where.get(), source.value(), context);
+        if (!matched.ok()) {
+            return matched.status();
+        }
+        if (!matched.value()) {
+            continue;
+        }
+
+        Row output;
+        output.reserve(columns.size());
+        for (const OutputColumn& column : columns) {
+            if (column.column.has_value()) {
+                output.push_back(source.value()[*column.column]);
+            } else {
+                auto value = evaluate_expression(*column.expression, source.value(), context);
+                if (!value.ok()) {
+                    return value.status();
+                }
+                output.push_back(std::move(value).value());
+            }
+        }
+
+        if (statement.distinct) {
+            const std::string key = row_key(output);
+            if (!seen.insert(key).second) {
+                continue;
+            }
+        }
+
+        std::vector<Value> keys;
+        keys.reserve(sort_keys.size());
+        for (const SortKey& sort_key : sort_keys) {
+            auto value = evaluate_expression(*sort_key.expression, source.value(), context);
+            if (!value.ok()) {
+                return value.status();
+            }
+            keys.push_back(std::move(value).value());
+        }
+        projected.push_back(ProjectedRow{std::move(output), std::move(keys)});
+    }
+
+    if (!sort_keys.empty()) {
+        std::stable_sort(projected.begin(), projected.end(),
+                         [&](const ProjectedRow& left, const ProjectedRow& right) {
+                             for (std::size_t i = 0; i < sort_keys.size(); ++i) {
+                                 const int cmp = compare_sort_values(left.sort_keys[i],
+                                                                     right.sort_keys[i]);
+                                 if (cmp != 0) {
+                                     return sort_keys[i].descending ? cmp > 0 : cmp < 0;
+                                 }
+                             }
+                             return false;
+                         });
+    }
+
+    apply_limit_offset(projected, statement.has_limit, statement.limit, statement.has_offset,
+                       statement.offset);
+
     exec::SelectResult result;
     result.headers.reserve(columns.size());
     for (const OutputColumn& column : columns) {
         result.headers.push_back(column.header);
     }
-    result.rows.reserve(scan.value().tuples.size());
-
-    for (const StoredTuple& stored : scan.value().tuples) {
-        auto values = TupleCodec::decode(schema, stored.data);
-        if (!values.ok()) {
-            return values.status();
-        }
-        std::vector<Value> row;
-        row.reserve(columns.size());
-        for (const OutputColumn& column : columns) {
-            row.push_back(values.value()[column.column]);
-        }
-        result.rows.push_back(std::move(row));
+    result.rows.reserve(projected.size());
+    for (ProjectedRow& row : projected) {
+        result.rows.push_back(std::move(row.values));
     }
 
     result.summary = std::format("SELECT  ·  строк: {}  ·  SeqScan  ·  страниц: {}",
                                  result.rows.size(), scan.value().pages_read);
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    record_query(seconds, scan.value().pages_read, result.rows.size(), result.summary);
     return result;
+}
+
+/// Выполнить UPDATE.
+Result<exec::UpdateResult> Database::execute_update(const sql::UpdateStmt& statement) {
+    const auto start = std::chrono::steady_clock::now();
+
+    auto table = catalog_.find_table(statement.table);
+    if (!table.ok()) {
+        return table.status();
+    }
+    auto heap = table_heap(statement.table);
+    if (!heap.ok()) {
+        return heap.status();
+    }
+
+    const Schema& schema = table.value()->schema;
+    RowContext context{&schema, table.value()->name, ""};
+
+    const Status where_bound = Binder::bind_where(statement.where.get(), context);
+    if (!where_bound.ok()) {
+        return where_bound;
+    }
+
+    std::vector<std::size_t> targets;
+    std::vector<const sql::Expr*> expressions;
+    targets.reserve(statement.assignments.size());
+    expressions.reserve(statement.assignments.size());
+    for (const sql::UpdateAssignment& assignment : statement.assignments) {
+        const auto index = schema.index_of(assignment.column);
+        if (!index.has_value()) {
+            return Status::error(
+                StatusCode::ColumnNotFound,
+                std::format("колонка \"{}\" не найдена в таблице \"{}\"", assignment.column,
+                            table.value()->name));
+        }
+        if (std::find(targets.begin(), targets.end(), *index) != targets.end()) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 std::format("колонка \"{}\" указана в SET дважды",
+                                             assignment.column));
+        }
+        const Status bound = Binder::bind_expression(*assignment.value, context);
+        if (!bound.ok()) {
+            return bound;
+        }
+        targets.push_back(*index);
+        expressions.push_back(assignment.value.get());
+    }
+
+    auto scan = heap.value()->scan();
+    if (!scan.ok()) {
+        return scan.status();
+    }
+
+    struct PendingUpdate {
+        RID rid;
+        std::vector<std::uint8_t> data;
+    };
+    std::vector<PendingUpdate> pending;
+
+    for (const StoredTuple& stored : scan.value().tuples) {
+        auto source = decode_row(schema, stored.data);
+        if (!source.ok()) {
+            return source.status();
+        }
+        auto matched = matches_where(statement.where.get(), source.value(), context);
+        if (!matched.ok()) {
+            return matched.status();
+        }
+        if (!matched.value()) {
+            continue;
+        }
+
+        Row values = source.value();
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            auto value = evaluate_expression(*expressions[i], source.value(), context);
+            if (!value.ok()) {
+                return value.status();
+            }
+            values[targets[i]] = std::move(value).value();
+        }
+
+        auto validated = validate_row(schema, std::move(values));
+        if (!validated.ok()) {
+            return validated.status();
+        }
+        auto encoded = TupleCodec::encode(schema, validated.value());
+        if (!encoded.ok()) {
+            return encoded.status();
+        }
+        pending.push_back(PendingUpdate{stored.rid, std::move(encoded).value()});
+    }
+
+    for (const PendingUpdate& update : pending) {
+        const Status deleted = heap.value()->delete_tuple(update.rid);
+        if (!deleted.ok()) {
+            return deleted;
+        }
+        auto inserted = heap.value()->insert_tuple(update.data);
+        if (!inserted.ok()) {
+            return inserted.status();
+        }
+    }
+
+    const std::string name = table.value()->name;
+    if (table.value()->first_page_id != heap.value()->first_page_id()) {
+        const Status updated =
+            catalog_.set_first_page_id(name, heap.value()->first_page_id());
+        if (!updated.ok()) {
+            return updated;
+        }
+        catalog_dirty_ = true;
+    }
+
+    const std::size_t updated = pending.size();
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    record_query(seconds, scan.value().pages_read, updated,
+                 std::format("Update {} ({})", name, updated));
+    return exec::UpdateResult{updated,
+                              std::format("UPDATE {}  ·  строк обновлено {}", name, updated)};
+}
+
+/// Выполнить DELETE.
+Result<exec::DeleteResult> Database::execute_delete(const sql::DeleteStmt& statement) {
+    const auto start = std::chrono::steady_clock::now();
+
+    auto table = catalog_.find_table(statement.table);
+    if (!table.ok()) {
+        return table.status();
+    }
+    auto heap = table_heap(statement.table);
+    if (!heap.ok()) {
+        return heap.status();
+    }
+
+    const Schema& schema = table.value()->schema;
+    RowContext context{&schema, table.value()->name, ""};
+
+    const Status where_bound = Binder::bind_where(statement.where.get(), context);
+    if (!where_bound.ok()) {
+        return where_bound;
+    }
+
+    auto scan = heap.value()->scan();
+    if (!scan.ok()) {
+        return scan.status();
+    }
+
+    std::vector<RID> targets;
+    for (const StoredTuple& stored : scan.value().tuples) {
+        auto source = decode_row(schema, stored.data);
+        if (!source.ok()) {
+            return source.status();
+        }
+        auto matched = matches_where(statement.where.get(), source.value(), context);
+        if (!matched.ok()) {
+            return matched.status();
+        }
+        if (matched.value()) {
+            targets.push_back(stored.rid);
+        }
+    }
+
+    for (const RID& rid : targets) {
+        const Status deleted = heap.value()->delete_tuple(rid);
+        if (!deleted.ok()) {
+            return deleted;
+        }
+    }
+
+    const std::size_t removed = targets.size();
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    record_query(seconds, scan.value().pages_read, removed,
+                 std::format("Delete {} ({})", table.value()->name, removed));
+    return exec::DeleteResult{removed,
+                              std::format("DELETE {}  ·  строк удалено {}", table.value()->name,
+                                          removed)};
+}
+
+/// Построить план выполнения.
+Result<std::string> Database::explain(const sql::Statement& statement) {
+    switch (statement.kind()) {
+        case sql::StatementKind::Select: {
+            const auto& select = static_cast<const sql::SelectStmt&>(statement);
+            if (!select.has_from) {
+                return std::string{"Project (без FROM)\n"};
+            }
+
+            auto table = catalog_.find_table(select.from_table);
+            if (!table.ok()) {
+                return table.status();
+            }
+            RowContext context{&table.value()->schema, table.value()->name, select.from_alias};
+            const Status bound = Binder::bind_where(select.where.get(), context);
+            if (!bound.ok()) {
+                return bound;
+            }
+            for (const sql::SelectItem& item : select.items) {
+                if (!item.star && item.expr != nullptr) {
+                    const Status item_bound = Binder::bind_expression(*item.expr, context);
+                    if (!item_bound.ok()) {
+                        return item_bound;
+                    }
+                }
+            }
+            for (const sql::OrderByItem& item : select.order_by) {
+                const Status order_bound = Binder::bind_expression(*item.expr, context);
+                if (!order_bound.ok()) {
+                    return order_bound;
+                }
+            }
+
+            std::string plan;
+            std::size_t level = 0;
+            if (select.has_limit || select.has_offset) {
+                plan += plan_line(level++, std::format("Limit {} Offset {}",
+                                                       select.has_limit ? select.limit : -1,
+                                                       select.has_offset ? select.offset : 0));
+            }
+            if (!select.order_by.empty()) {
+                plan += plan_line(level++, order_by_text(select.order_by));
+            }
+            if (select.distinct) {
+                plan += plan_line(level++, "Distinct");
+            }
+
+            const bool has_count = std::any_of(
+                select.items.begin(), select.items.end(), [](const sql::SelectItem& item) {
+                    return item.expr != nullptr &&
+                           item.expr->kind() == sql::ExprKind::FunctionCall;
+                });
+            if (has_count) {
+                std::string aggregates = "Aggregate [";
+                for (std::size_t i = 0; i < select.items.size(); ++i) {
+                    if (i > 0) {
+                        aggregates += ", ";
+                    }
+                    aggregates += select_header(select.items[i]);
+                }
+                aggregates += ']';
+                plan += plan_line(level++, aggregates);
+            } else {
+                std::string project = "Project [";
+                for (std::size_t i = 0; i < select.items.size(); ++i) {
+                    if (i > 0) {
+                        project += ", ";
+                    }
+                    project += select_header(select.items[i]);
+                }
+                project += ']';
+                plan += plan_line(level++, project);
+            }
+
+            if (select.where != nullptr) {
+                plan += plan_line(level++, "Filter (" + format_expression(*select.where) + ")");
+            }
+            plan += plan_line(level, "SeqScan " + table.value()->name);
+            return plan;
+        }
+
+        case sql::StatementKind::Update: {
+            const auto& update = static_cast<const sql::UpdateStmt&>(statement);
+            auto table = catalog_.find_table(update.table);
+            if (!table.ok()) {
+                return table.status();
+            }
+            RowContext context{&table.value()->schema, table.value()->name, ""};
+            const Status bound = Binder::bind_where(update.where.get(), context);
+            if (!bound.ok()) {
+                return bound;
+            }
+            std::string plan = plan_line(0, "Update " + table.value()->name);
+            if (update.where != nullptr) {
+                plan += plan_line(1, "Filter (" + format_expression(*update.where) + ")");
+            }
+            plan += plan_line(update.where != nullptr ? 2 : 1, "SeqScan " + table.value()->name);
+            return plan;
+        }
+
+        case sql::StatementKind::Delete: {
+            const auto& remove = static_cast<const sql::DeleteStmt&>(statement);
+            auto table = catalog_.find_table(remove.table);
+            if (!table.ok()) {
+                return table.status();
+            }
+            RowContext context{&table.value()->schema, table.value()->name, ""};
+            const Status bound = Binder::bind_where(remove.where.get(), context);
+            if (!bound.ok()) {
+                return bound;
+            }
+            std::string plan = plan_line(0, "Delete " + table.value()->name);
+            if (remove.where != nullptr) {
+                plan += plan_line(1, "Filter (" + format_expression(*remove.where) + ")");
+            }
+            plan += plan_line(remove.where != nullptr ? 2 : 1, "SeqScan " + table.value()->name);
+            return plan;
+        }
+
+        case sql::StatementKind::Insert: {
+            const auto& insert = static_cast<const sql::InsertStmt&>(statement);
+            return plan_line(0, std::format("Insert {} ({} строк)", insert.table,
+                                            insert.rows.size()));
+        }
+
+        case sql::StatementKind::CreateTable:
+            return std::string{"DDL CREATE TABLE\n"};
+        case sql::StatementKind::DropTable:
+            return std::string{"DDL DROP TABLE\n"};
+        case sql::StatementKind::DescribeTable:
+            return std::string{"DDL DESCRIBE\n"};
+        case sql::StatementKind::Explain: {
+            const auto& explain_statement = static_cast<const sql::ExplainStmt&>(statement);
+            if (explain_statement.statement == nullptr) {
+                return Status::error(StatusCode::Internal, "EXPLAIN без инструкции");
+            }
+            return explain(*explain_statement.statement);
+        }
+    }
+
+    return Status::error(StatusCode::NotImplemented, "EXPLAIN для этой инструкции не поддержан");
 }
 
 /// Число живых строк таблицы.
@@ -649,6 +1329,22 @@ Result<std::uint64_t> Database::row_count(std::string_view table) const {
                              std::format("таблица \"{}\" не найдена", table));
     }
     return heap->count_rows();
+}
+
+/// Статистика БД и последнего запроса.
+exec::DatabaseStats Database::stats() const {
+    exec::DatabaseStats result;
+    result.page_count = disk_->page_count();
+    result.pool_size = buffer_pool_->pool_size();
+    result.pages_in_cache = buffer_pool_->pages_in_cache();
+    result.dirty_pages = buffer_pool_->dirty_pages();
+    result.hits = buffer_pool_->hits();
+    result.misses = buffer_pool_->misses();
+    result.last_query_seconds = last_query_seconds_;
+    result.last_pages_read = last_pages_read_;
+    result.last_rows = last_rows_;
+    result.last_plan = last_plan_;
+    return result;
 }
 
 }  // namespace minidb
