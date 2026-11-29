@@ -172,17 +172,19 @@ MINIDB_TEST(database, select_constant_without_from) {
     CHECK_EQ(selected.value().rows[0][0].as_bigint(), std::int64_t{7});
 }
 
-/// SELECT с WHERE честно сообщает, что этап 4 ещё не наступил.
-MINIDB_TEST(database, where_not_implemented) {
+/// SELECT с WHERE фильтрует строки по условию.
+MINIDB_TEST(database, where_filters_rows) {
     minidb::test::TempFile file("minidb_db_where.mdb");
     auto opened = Database::open(file.path(), true, kTestPoolBytes);
     CHECK_TRUE(opened.ok());
     Database& db = *opened.value();
     CHECK_TRUE(run_ddl(db, "CREATE TABLE t (id INT PRIMARY KEY);").ok());
+    CHECK_TRUE(run_insert(db, "INSERT INTO t VALUES (1), (2), (3);").ok());
 
-    const auto selected = run_select(db, "SELECT * FROM t WHERE id = 1;");
-    CHECK_FALSE(selected.ok());
-    CHECK_EQ(selected.status().code(), StatusCode::NotImplemented);
+    const auto selected = run_select(db, "SELECT * FROM t WHERE id = 2;");
+    CHECK_TRUE(selected.ok());
+    CHECK_EQ(selected.value().rows.size(), std::size_t{1});
+    CHECK_EQ(selected.value().rows[0][0].as_int(), std::int32_t{2});
 }
 
 /// COUNT по колонке не считает NULL.

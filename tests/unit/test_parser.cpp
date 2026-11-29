@@ -184,7 +184,7 @@ MINIDB_TEST(parser, select_where_like) {
     CHECK_EQ(as_literal(*like.right).value.as_varchar(), std::string{"A%"});
 
     const auto negated = parse_ok("SELECT * FROM t WHERE name NOT LIKE 'A%';");
-    CHECK(as_binary(*as_select(*negated).where).op == BinaryExpr::Op::Like);
+    CHECK(as_binary(*as_select(*negated).where).op == BinaryExpr::Op::NotLike);
 }
 
 /// COUNT(*) — вызов функции со звёздочкой.
@@ -383,9 +383,8 @@ MINIDB_TEST(parser, trailing_text_after_statement) {
 
 /// Ошибка: неизвестная инструкция.
 MINIDB_TEST(parser, unknown_statement) {
-    const auto status = parse_error("UPDATE t SET x = 1;");
-    CHECK(status.message().find("CREATE, DROP, DESCRIBE, INSERT или SELECT") !=
-          std::string_view::npos);
+    const auto status = parse_error("GRANT ALL ON t;");
+    CHECK(status.message().find("UPDATE, DELETE или EXPLAIN") != std::string_view::npos);
 }
 
 /// Ошибка: неожиданное ключевое слово вместо выражения.
