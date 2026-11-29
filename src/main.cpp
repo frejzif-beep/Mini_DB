@@ -1,8 +1,8 @@
 //  MiniDB — точка входа CLI
 //
 //  Разбирает аргументы командной строки (--help, --version, --create,
-//  -c/-f, --log-level, --buffer-pool-size), проверяет их сочетания
-//  и возвращает коды 0/1/2/3. Работа с файлом БД появится на этапе 3.
+//  -c/-f, --log-level, --buffer-pool-size), проверяет их сочетания,
+//  открывает файл БД через REPL и возвращает коды 0/1/2/3.
 
 #include "minidb/cli/repl.hpp"
 #include "minidb/common/logging.hpp"
@@ -273,8 +273,15 @@ int main(int argc, char** argv) {
     repl_options.color = options.color;
     repl_options.create = options.create_db;
     repl_options.interactive = stdin_is_tty();
+    repl_options.buffer_pool_mb = options.buffer_pool_mb;
 
     minidb::cli::Repl repl(std::move(repl_options));
+
+    const minidb::Status opened = repl.open_database();
+    if (!opened.ok()) {
+        std::cerr << "ОШИБКА " << opened.to_string() << '\n';
+        return static_cast<int>(ExitCode::DbError);
+    }
 
     if (!options.command.empty()) {
         return repl.execute_one(options.command) ? static_cast<int>(ExitCode::Ok)

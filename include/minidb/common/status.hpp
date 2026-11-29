@@ -63,6 +63,7 @@ enum class StatusCode : std::uint8_t {
     // Хранилище
     BufferPoolFull,
     PageNotFound,
+    PageFull,
 };
 
 /// Короткое английское имя кода (для логов и отладки).
@@ -95,6 +96,7 @@ enum class StatusCode : std::uint8_t {
         case StatusCode::DeadlockDetected: return "DeadlockDetected";
         case StatusCode::BufferPoolFull: return "BufferPoolFull";
         case StatusCode::PageNotFound: return "PageNotFound";
+        case StatusCode::PageFull: return "PageFull";
     }
     return "Unknown";
 }
@@ -129,6 +131,7 @@ enum class StatusCode : std::uint8_t {
         case StatusCode::DeadlockDetected: return "E-TXN-04";
         case StatusCode::BufferPoolFull: return "E-BUF-01";
         case StatusCode::PageNotFound: return "E-BUF-02";
+        case StatusCode::PageFull: return "E-PAGE-01";
     }
     return "E-INT-99";
 }
@@ -163,6 +166,7 @@ enum class StatusCode : std::uint8_t {
         case StatusCode::DeadlockDetected: return "обнаружена взаимная блокировка";
         case StatusCode::BufferPoolFull: return "буферный пул заполнен";
         case StatusCode::PageNotFound: return "страница не найдена";
+        case StatusCode::PageFull: return "на странице недостаточно места";
     }
     return "неизвестная ошибка";
 }

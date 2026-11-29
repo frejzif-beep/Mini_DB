@@ -3,24 +3,31 @@
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
 B+Tree-индексы, транзакции с WAL и восстановлением после сбоя, консольный REPL.
 
-**Этап 2 завершён. Следующий этап — 3 (storage engine и персистентность).**
+**Этап 3 завершён. Следующий этап — 4 (полноценный DML-исполнитель).**
 
 ## Что уже работает
 
 - Сборка проекта через CMake, библиотека ядра `minidb_core` и клиент `minidb.exe`.
 - Модуль `common`: коды ошибок `Status`, `Result<T>`, типы `TypeId`, значения `Value`,
-  потокобезопасный логгер с уровнями, преобразования типов.
+  потокобезопасный логгер с уровнями, преобразования типов, byte I/O и CRC32.
 - SQL-фронтенд: лексер, парсер рекурсивным спуском, AST для `CREATE TABLE`, `DROP TABLE`,
   `DESCRIBE`, `INSERT`, `SELECT` и выражений; ошибки с кодом, строкой, позицией и `^`.
-- Каталог таблиц в памяти: `CREATE TABLE` / `DROP TABLE` / `DESCRIBE`, проверки DDL,
+- Каталог таблиц: `CREATE TABLE` / `DROP TABLE` / `DESCRIBE`, проверки DDL,
   `DEFAULT`, `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `VARCHAR(n)`.
+- **Storage engine:** файл `*.mdb`, страницы 4 КБ, slotted-страницы, CRC32,
+  `DiskManager`, буферный пул с Clock-вытеснением, `TableHeap`, `FreeSpaceMap`.
+- **Персистентность:** каталог и строки сохраняются в файл и читаются после
+  перезапуска процесса. `INSERT` реально пишет данные, `SELECT * FROM t` и
+  `SELECT COUNT(*) FROM t` читают их обратно.
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
-  `.help`, `.history`, `.read`, `.tables`, `.schema`, `.quit`; режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 134 unit-теста на `Status`, `Result`, `Value`, `TypeId`,
-  логирование, лексер, парсер, схему, каталог и DDL.
+  `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.quit`;
+  режимы `-c` и `-f`.
+- Тестовый микро-фреймворк и 174 unit-теста на `Status`, `Result`, `Value`, `TypeId`,
+  логирование, лексер, парсер, схему, каталог, DDL, страницы, DiskManager,
+  буферный пул, TableHeap, кодек кортежей, форматтер и Database.
 
-DDL уже выполняется (таблицы видны в каталоге до выхода из процесса). `INSERT` и `SELECT`
-пока только разбираются: хранение — этап 3, фильтры и сортировка — этап 4.
+DDL и `INSERT`/`SELECT` уже выполняются на реальном файле. `WHERE`, `ORDER BY`,
+`UPDATE` и `DELETE` — этап 4, индексы — этап 5, транзакции и WAL — этап 7.
 
 ## Требования
 
@@ -76,47 +83,77 @@ build-mingw\minidb.exe data\demo.mdb
 ```
 minidb> CREATE TABLE users (
 minidb->     id INT PRIMARY KEY,
-minidb->     name VARCHAR(50) NOT NULL
+minidb->     name VARCHAR(50) NOT NULL,
+minidb->     age INT DEFAULT 18
 minidb-> );
-OK  CREATE TABLE users  ·  колонок 2  ·  таблица добавлена в каталог  ·  0.000 c
+OK  CREATE TABLE users  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
+
+minidb> INSERT INTO users (id, name) VALUES (1, 'Анна'), (2, 'Борис');
+OK  INSERT users  ·  строк вставлено 2  ·  0.001 c
+
+minidb> SELECT * FROM users;
++----+-------+-----+
+| id | name  | age |
++----+-------+-----+
+|  1 | Анна  |  18 |
+|  2 | Борис |  18 |
++----+-------+-----+
+OK  SELECT  ·  строк: 2  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 
 minidb> .tables
 Таблицы (1):
-  users  ·  колонок 2
+  users  ·  колонок 3  ·  строк 2
 
-minidb> .schema users
-CREATE TABLE users (
-    id    INT          PRIMARY KEY,
-    name  VARCHAR(50)  NOT NULL
-);
+minidb> .quit
 ```
 
+Данные лежат в `data\demo.mdb` и остаются на месте после повторного запуска.
 Команды REPL: `.help`, `.history`, `.read <файл>`, `.tables`, `.schema [таблица]`,
 `.quit` / `.exit`. `Ctrl+C` очищает текущий ввод и не завершает программу.
 
-### DDL-скрипт
+### Скрипт этапа 3: создать, вставить, прочитать
 
 ```bat
-build-mingw\minidb.exe --no-color data\demo.mdb -f tests\sql\stage2_demo.sql
+del data\stage3.mdb
+build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_demo.sql
 ```
 
 ```
-OK  CREATE TABLE users  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.000 c
-CREATE TABLE users (
-    id    INT          PRIMARY KEY,
-    name  VARCHAR(50)  NOT NULL,
-    age   INT          DEFAULT 18
-);
-OK  DESCRIBE users  ·  колонок 3  ·  0.000 c
+OK  CREATE TABLE users  ·  колонок 4  ·  таблица добавлена в каталог  ·  0.003 c
+OK  INSERT users  ·  строк вставлено 3  ·  0.001 c
+OK  INSERT users  ·  строк вставлено 1  ·  0.000 c
++----+-------+-----+--------+
+| id | name  | age | active |
++----+-------+-----+--------+
+|  1 | Анна  |  30 | TRUE   |
+|  2 | Борис |  41 | TRUE   |
+|  3 | Вера  |  25 | TRUE   |
+|  4 | Глеб  |  18 | TRUE   |
++----+-------+-----+--------+
+OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ...
-OK  DROP TABLE orders  ·  колонок 3  ·  таблица удалена из каталога  ·  0.000 c
+OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+```
+
+Повторный запуск на том же файле читает те же строки:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_reopen.sql
 ```
 
 ### Одна команда или скрипт
 
 ```bat
 build-mingw\minidb.exe --no-color -c "SELECT 1+2*3;" data\demo.mdb
-build-mingw\minidb.exe --no-color data\demo.mdb -f tests\sql\stage1_demo.sql
+```
+
+```
++------+
+| expr |
++------+
+|    7 |
++------+
+OK  SELECT  ·  1 строка  ·  без FROM  ·  0.000 c
 ```
 
 Пример ошибки с позицией:
@@ -143,8 +180,16 @@ ctest --test-dir build-mingw --output-on-failure
 
 ```bat
 build-mingw\minidb_tests.exe --filter=value
-build-mingw\minidb_tests.exe --filter=catalog
+build-mingw\minidb_tests.exe --filter=storage
+build-mingw\minidb_tests.exe --filter=database
 build-mingw\minidb_tests.exe --list
+```
+
+Приёмочный тест этапа 3 вставляет 100 000 строк, закрывает файл, открывает его
+снова и проверяет `COUNT(*) = 100000`:
+
+```bat
+build-mingw\minidb_tests.exe --filter=storage_stress
 ```
 
 ## Структура проекта
@@ -163,9 +208,10 @@ data/             файлы БД (не попадают в git)
 
 - [`PLAN.md`](PLAN.md) — полный план работ, требования, архитектура, этапы 0–10.
 - [`CHANGELOG.md`](CHANGELOG.md) — итоги по этапам простыми словами: что сделано и как проверить.
+- [`docs/storage-format.md`](docs/storage-format.md) — формат страниц, кортежей, каталога и файла БД.
 - [`docs/defense.md`](docs/defense.md) — краткое описание проекта и ответное слово для защиты.
 - [`docs/demo.md`](docs/demo.md) — что проверить руками и как показать проект на демо.
-- `docs/` — архитектура, грамматика SQL и формат хранения появятся на этапах 3–10.
+- `docs/` — архитектура и грамматика SQL появятся на этапах 4–10.
 
 ## Коды возврата `minidb`
 

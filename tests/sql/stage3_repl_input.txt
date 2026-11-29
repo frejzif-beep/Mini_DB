@@ -1,0 +1,5 @@
+SELECT * FROM users;
+SELECT COUNT(*) FROM users;
+.tables
+.schema users
+.quit

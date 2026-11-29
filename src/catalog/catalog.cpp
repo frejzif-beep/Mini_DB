@@ -1,17 +1,129 @@
 // MiniDB — реализация каталога таблиц
 //
 //  Создание, поиск и удаление таблиц; имена сравниваются без учёта регистра,
-//  при создании проверяются дубликаты и схема. Каталог пока в памяти.
+//  при создании проверяются дубликаты и схема. Здесь же — сериализация
+//  каталога для системных страниц и загрузка из них.
 
 #include "minidb/catalog/catalog.hpp"
 
+#include "minidb/common/byte_io.hpp"
 #include "minidb/common/string_utils.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <format>
+#include <span>
 #include <utility>
 
 namespace minidb {
+namespace {
+
+/// Магия сериализованного каталога ("MDBC").
+constexpr std::uint32_t kCatalogMagic = 0x4D444243u;
+
+/// Версия формата каталога.
+constexpr std::uint32_t kCatalogVersion = 1;
+
+/// Флаги колонки в сериализованном виде.
+constexpr std::uint8_t kFlagNotNull = 0x01;
+constexpr std::uint8_t kFlagPrimary = 0x02;
+constexpr std::uint8_t kFlagUnique = 0x04;
+constexpr std::uint8_t kFlagDefault = 0x08;
+
+/// Ошибка повреждённого каталога.
+Status corrupted(std::string message) {
+    return Status::error(StatusCode::FileCorrupted, std::move(message));
+}
+
+/// Записать значение (включая NULL) в каталог.
+void write_value(ByteWriter& writer, const Value& value) {
+    if (value.is_null()) {
+        writer.u8(0);
+        return;
+    }
+    switch (value.type()) {
+        case TypeId::Int:
+            writer.u8(1);
+            writer.u32(static_cast<std::uint32_t>(value.as_int()));
+            break;
+        case TypeId::BigInt:
+            writer.u8(2);
+            writer.u64(static_cast<std::uint64_t>(value.as_bigint()));
+            break;
+        case TypeId::Double:
+            writer.u8(3);
+            writer.u64(std::bit_cast<std::uint64_t>(value.as_double()));
+            break;
+        case TypeId::Bool:
+            writer.u8(4);
+            writer.u8(value.as_bool() ? 1 : 0);
+            break;
+        case TypeId::Varchar:
+            writer.u8(5);
+            writer.string32(value.as_varchar());
+            break;
+        case TypeId::Invalid:
+            writer.u8(0);
+            break;
+    }
+}
+
+/// Прочитать значение из каталога.
+Status read_value(ByteReader& reader, Value& value) {
+    std::uint8_t tag = 0;
+    if (!reader.u8(tag)) {
+        return corrupted("каталог обрывается на значении DEFAULT");
+    }
+    switch (tag) {
+        case 0:
+            value = Value::null();
+            return Status::success();
+        case 1: {
+            std::uint32_t raw = 0;
+            if (!reader.u32(raw)) {
+                return corrupted("каталог обрывается на INT");
+            }
+            value = Value::make_int(static_cast<std::int32_t>(raw));
+            return Status::success();
+        }
+        case 2: {
+            std::uint64_t raw = 0;
+            if (!reader.u64(raw)) {
+                return corrupted("каталог обрывается на BIGINT");
+            }
+            value = Value::make_bigint(static_cast<std::int64_t>(raw));
+            return Status::success();
+        }
+        case 3: {
+            std::uint64_t raw = 0;
+            if (!reader.u64(raw)) {
+                return corrupted("каталог обрывается на DOUBLE");
+            }
+            value = Value::make_double(std::bit_cast<double>(raw));
+            return Status::success();
+        }
+        case 4: {
+            std::uint8_t raw = 0;
+            if (!reader.u8(raw)) {
+                return corrupted("каталог обрывается на BOOL");
+            }
+            value = Value::make_bool(raw != 0);
+            return Status::success();
+        }
+        case 5: {
+            std::string text;
+            if (!reader.string32(text)) {
+                return corrupted("каталог обрывается на VARCHAR");
+            }
+            value = Value::make_varchar(std::move(text));
+            return Status::success();
+        }
+        default:
+            return corrupted(std::format("неизвестный тег значения DEFAULT: {}", tag));
+    }
+}
+
+}  // namespace
 
 /// Создать таблицу.
 Status Catalog::create_table(std::string name, Schema schema) {
@@ -88,6 +200,138 @@ std::optional<std::size_t> Catalog::find_index(std::string_view name) const {
         }
     }
     return std::nullopt;
+}
+
+/// Запомнить первую страницу таблицы.
+Status Catalog::set_first_page_id(std::string_view name, std::uint32_t page_id) {
+    const auto index = find_index(name);
+    if (!index.has_value()) {
+        return Status::error(StatusCode::TableNotFound,
+                             std::format("таблица \"{}\" не найдена", name));
+    }
+    tables_[*index].first_page_id = page_id;
+    return Status::success();
+}
+
+/// Сериализовать каталог.
+std::vector<std::uint8_t> Catalog::serialize() const {
+    ByteWriter writer;
+    writer.u32(kCatalogMagic);
+    writer.u32(kCatalogVersion);
+    writer.u32(static_cast<std::uint32_t>(tables_.size()));
+
+    for (const TableInfo& table : tables_) {
+        writer.string16(table.name);
+        writer.u32(table.first_page_id);
+        writer.u16(static_cast<std::uint16_t>(table.schema.size()));
+
+        for (const Column& column : table.schema.columns()) {
+            writer.string16(column.name);
+            writer.u8(static_cast<std::uint8_t>(column.type));
+            writer.u32(static_cast<std::uint32_t>(column.varchar_length));
+
+            std::uint8_t flags = 0;
+            if (column.not_null) {
+                flags |= kFlagNotNull;
+            }
+            if (column.primary_key) {
+                flags |= kFlagPrimary;
+            }
+            if (column.unique) {
+                flags |= kFlagUnique;
+            }
+            if (column.has_default) {
+                flags |= kFlagDefault;
+            }
+            writer.u8(flags);
+
+            if (column.has_default) {
+                write_value(writer, column.default_value);
+            }
+        }
+    }
+
+    return writer.take();
+}
+
+/// Загрузить каталог из байтов.
+Status Catalog::deserialize(std::span<const std::uint8_t> data) {
+    ByteReader reader(data);
+
+    std::uint32_t magic = 0;
+    std::uint32_t version = 0;
+    std::uint32_t table_count = 0;
+    if (!reader.u32(magic) || !reader.u32(version) || !reader.u32(table_count)) {
+        return corrupted("заголовок каталога обрывается");
+    }
+    if (magic != kCatalogMagic) {
+        return corrupted("неверная магия каталога");
+    }
+    if (version != kCatalogVersion) {
+        return corrupted(std::format("неподдерживаемая версия каталога {}", version));
+    }
+    if (table_count > 1'000'000u) {
+        return corrupted(std::format("подозрительное число таблиц: {}", table_count));
+    }
+
+    std::vector<TableInfo> tables;
+    tables.reserve(table_count);
+
+    for (std::uint32_t table_index = 0; table_index < table_count; ++table_index) {
+        std::string table_name;
+        std::uint32_t first_page_id = kInvalidPageId;
+        std::uint16_t column_count = 0;
+        if (!reader.string16(table_name) || !reader.u32(first_page_id) ||
+            !reader.u16(column_count)) {
+            return corrupted("каталог обрывается на описании таблицы");
+        }
+        if (table_name.empty()) {
+            return corrupted("в каталоге пустое имя таблицы");
+        }
+
+        std::vector<Column> columns;
+        columns.reserve(column_count);
+        for (std::uint16_t column_index = 0; column_index < column_count; ++column_index) {
+            std::string column_name;
+            std::uint8_t type_byte = 0;
+            std::uint32_t varchar_length = 0;
+            std::uint8_t flags = 0;
+            if (!reader.string16(column_name) || !reader.u8(type_byte) ||
+                !reader.u32(varchar_length) || !reader.u8(flags)) {
+                return corrupted("каталог обрывается на описании колонки");
+            }
+            if (type_byte > static_cast<std::uint8_t>(TypeId::Varchar)) {
+                return corrupted(std::format("неизвестный тип колонки: {}", type_byte));
+            }
+
+            Column column;
+            column.name = std::move(column_name);
+            column.type = static_cast<TypeId>(type_byte);
+            column.varchar_length = varchar_length;
+            column.not_null = (flags & kFlagNotNull) != 0;
+            column.primary_key = (flags & kFlagPrimary) != 0;
+            column.unique = (flags & kFlagUnique) != 0;
+            column.has_default = (flags & kFlagDefault) != 0;
+            if (column.has_default) {
+                const Status read = read_value(reader, column.default_value);
+                if (!read.ok()) {
+                    return read;
+                }
+            }
+            columns.push_back(std::move(column));
+        }
+
+        Schema schema(std::move(columns));
+        const Status valid = schema.validate();
+        if (!valid.ok()) {
+            return corrupted(std::format("схема таблицы \"{}\" некорректна: {}", table_name,
+                                         valid.message()));
+        }
+        tables.push_back(TableInfo{std::move(table_name), std::move(schema), first_page_id});
+    }
+
+    tables_ = std::move(tables);
+    return Status::success();
 }
 
 }  // namespace minidb

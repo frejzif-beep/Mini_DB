@@ -1,14 +1,16 @@
 // MiniDB — интерактивная консоль (REPL)
 //
 //  Читает ввод построчно, продолжает набор до `;`, выполняет мета-команды
-//  (.help, .quit, .history, .read) и передаёт SQL в парсер. На этапе 1
-//  запросы только разбираются: каталог, хранение и исполнение — следующие этапы.
+//  (.help, .quit, .history, .read, .tables, .schema) и передаёт SQL
+//  в Database: DDL, INSERT и SELECT работают с реальным файлом БД.
 
 #pragma once
 
-#include "minidb/catalog/catalog.hpp"
 #include "minidb/common/status.hpp"
+#include "minidb/exec/database.hpp"
 
+#include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,10 +19,11 @@ namespace minidb::cli {
 
 /// Параметры запуска REPL.
 struct ReplOptions {
-    std::string db_path;        ///< путь к файлу БД (пока не используется)
-    bool color = true;          ///< цветной вывод OK/ОШИБКА
-    bool create = false;        ///< режим --create
-    bool interactive = true;    ///< печатать приглашение и баннер
+    std::string db_path;                ///< путь к файлу БД
+    bool color = true;                  ///< цветной вывод OK/ОШИБКА
+    bool create = false;                ///< режим --create
+    bool interactive = true;            ///< печатать приглашение и баннер
+    std::size_t buffer_pool_mb = 64;    ///< размер буферного пула в МБ
 };
 
 /// Консоль MiniDB: ввод, мета-команды, разбор SQL и вывод результата.
@@ -28,6 +31,12 @@ class Repl {
 public:
     /// Создать REPL с указанными параметрами.
     explicit Repl(ReplOptions options);
+
+    /// Открыть файл БД. Вызывается до run()/execute_one().
+    [[nodiscard]] Status open_database();
+
+    /// Открыта ли база.
+    [[nodiscard]] bool database_open() const noexcept { return database_ != nullptr; }
 
     /// Запустить интерактивный цикл. Возвращает код возврата процесса.
     int run();
@@ -71,7 +80,7 @@ private:
 
     ReplOptions options_;
     std::vector<std::string> history_;
-    Catalog catalog_;
+    std::unique_ptr<Database> database_;
 };
 
 }  // namespace minidb::cli

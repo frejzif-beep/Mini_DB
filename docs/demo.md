@@ -1,9 +1,10 @@
-# Ручная проверка и демо (этап 2)
+# Ручная проверка и демо (этап 3)
 
-Этап 2 — это каталог таблиц и DDL. `CREATE TABLE` теперь **реально создаёт** таблицу
-в каталоге, `DROP TABLE` удаляет её, `DESCRIBE`, `.tables` и `.schema` показывают схемы.
-Каталог живёт **в памяти сессии**: после выхода таблицы исчезают. `INSERT` и `SELECT`
-пока разбираются, но не исполняются — хранение в файле начинается на этапе 3.
+Этап 3 — это **storage engine и персистентность**. Данные реально лежат в файле
+`*.mdb`: `INSERT` пишет строки в страницы, `SELECT *` и `COUNT(*)` читают их
+обратно, каталог сохраняется в системных страницах. После закрытия и повторного
+запуска таблицы и строки на месте.
+
 Ниже — команды и реальные ожидаемые выводы (Windows 11, GCC 15.2.0, CMake 4.3.1).
 
 ---
@@ -29,98 +30,116 @@ build-mingw\minidb.exe --version
 MiniDB 0.1.0 (Debug, GCC 15.2.0, C++20)
 ```
 
-**Что сказать:** «Программа собирается и знает свою версию, компилятор и стандарт языка».
+**Что сказать:** «Программа собирается, знает версию и стандарт языка».
 
 ---
 
-## 2. DDL-скрипт: создать, показать, удалить
+## 2. Создание, INSERT и SELECT на реальном файле
 
 ```bat
-build-mingw\minidb.exe --no-color data\demo.mdb -f tests\sql\stage2_demo.sql
+del data\stage3.mdb
+build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_demo.sql
 ```
 
 ```
-OK  CREATE TABLE users  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.000 c
-CREATE TABLE users (
-    id    INT          PRIMARY KEY,
-    name  VARCHAR(50)  NOT NULL,
-    age   INT          DEFAULT 18
-);
-OK  DESCRIBE users  ·  колонок 3  ·  0.000 c
-OK  CREATE TABLE orders  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.000 c
-CREATE TABLE orders (
-    id       INT     PRIMARY KEY,
-    user_id  INT     NOT NULL,
-    amount   DOUBLE  DEFAULT 0
-);
-OK  DESCRIBE orders  ·  колонок 3  ·  0.000 c
-OK  DROP TABLE orders  ·  колонок 3  ·  таблица удалена из каталога  ·  0.000 c
+OK  CREATE TABLE users  ·  колонок 4  ·  таблица добавлена в каталог  ·  0.003 c
+OK  INSERT users  ·  строк вставлено 3  ·  0.001 c
+OK  INSERT users  ·  строк вставлено 1  ·  0.000 c
++----+-------+-----+--------+
+| id | name  | age | active |
++----+-------+-----+--------+
+|  1 | Анна  |  30 | TRUE   |
+|  2 | Борис |  41 | TRUE   |
+|  3 | Вера  |  25 | TRUE   |
+|  4 | Глеб  |  18 | TRUE   |
++----+-------+-----+--------+
+OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
++----+-------+
+| id | name  |
++----+-------+
+|  1 | Анна  |
+|  2 | Борис |
+|  3 | Вера  |
+|  4 | Глеб  |
++----+-------+
+OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
++----------+
+| COUNT(*) |
++----------+
+|        4 |
++----------+
+OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ```
 
-**Что сказать:** «`CREATE TABLE` не просто разбирается — таблица появляется в каталоге.
-`DESCRIBE` печатает её схему, `DROP TABLE` удаляет. Видно, что `PRIMARY KEY`, `NOT NULL`
-и `DEFAULT` сохранились в схеме».
+**Что сказать:** «`CREATE TABLE` создаёт таблицу в каталоге, `INSERT` пишет
+строки в страницы файла, `SELECT` читает их обратно. `age` и `active` у Глеба
+взялись из `DEFAULT`, потому что в `INSERT` указаны только `id` и `name`.
+Кириллица в таблице выровнена — форматтер считает ширину UTF-8».
 
 ---
 
-## 3. Сессия: `.tables`, `.schema`, ошибки
+## 3. Главное: данные переживают перезапуск
+
+Процесс уже завершился. Запускаем **новый** процесс на том же файле:
 
 ```bat
-build-mingw\minidb.exe --no-color data\demo.mdb < tests\sql\stage2_repl_input.txt
+build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_reopen.sql
 ```
 
 ```
-OK  CREATE TABLE users  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.000 c
-OK  CREATE TABLE orders  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.000 c
-Таблицы (2):
-  orders  ·  колонок 3
-  users  ·  колонок 3
-CREATE TABLE users (
-    id    INT          PRIMARY KEY,
-    name  VARCHAR(50)  NOT NULL,
-    age   INT          DEFAULT 18
-);
-CREATE TABLE orders (
-    id       INT     PRIMARY KEY,
-    user_id  INT     NOT NULL,
-    amount   DOUBLE
-);
-CREATE TABLE users (
-    id    INT          PRIMARY KEY,
-    name  VARCHAR(50)  NOT NULL,
-    age   INT          DEFAULT 18
-);
-CREATE TABLE orders (
-    id       INT     PRIMARY KEY,
-    user_id  INT     NOT NULL,
-    amount   DOUBLE
-);
-OK  DESCRIBE orders  ·  колонок 3  ·  0.000 c
-OK  DROP TABLE orders  ·  колонок 3  ·  таблица удалена из каталога  ·  0.000 c
++----+-------+-----+--------+
+| id | name  | age | active |
++----+-------+-----+--------+
+|  1 | Анна  |  30 | TRUE   |
+|  2 | Борис |  41 | TRUE   |
+|  3 | Вера  |  25 | TRUE   |
+|  4 | Глеб  |  18 | TRUE   |
++----+-------+-----+--------+
+OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
++----------+
+| COUNT(*) |
++----------+
+|        4 |
++----------+
+OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+```
+
+**Что сказать:** «Это новый процесс. Он прочитал каталог из системных страниц,
+нашёл первую страницу таблицы и прочитал строки из файла. Данные не потерялись».
+
+---
+
+## 4. Каталог: `.tables` и `.schema`
+
+```bat
+build-mingw\minidb.exe --no-color data\stage3.mdb < tests\sql\stage3_repl_input.txt
+```
+
+```
 Таблицы (1):
-  users  ·  колонок 3
-ОШИБКА E-TABLE-02: таблица "USERS" уже существует
-ОШИБКА E-TABLE-01: таблица "missing" не найдена
+  users  ·  колонок 4  ·  строк 4
+CREATE TABLE users (
+    id      INT          PRIMARY KEY,
+    name    VARCHAR(50)  NOT NULL,
+    age     INT          DEFAULT 18,
+    active  BOOL         DEFAULT TRUE
+);
 ```
 
-Порядок строк `stdout` и `stderr` в консоли может отличаться — это разные потоки.
-Главное: после `DROP TABLE orders` в `.tables` осталась одна таблица; повторное
-создание `USERS` дало `E-TABLE-02`, а `DESCRIBE missing` — `E-TABLE-01`.
-
-**Что сказать:** «Имена таблиц сравниваются без учёта регистра, поэтому `USERS` —
-дубликат `users`. Ошибки имеют стабильные коды, а не просто текст».
+**Что сказать:** «`.tables` показывает число колонок и живых строк,
+`.schema` печатает DDL. Схема тоже загружена из файла, а не введена заново».
 
 ---
 
-## 4. Интерактивная консоль
+## 5. Интерактивная консоль
 
 ```bat
-build-mingw\minidb.exe --no-color data\demo.mdb
+build-mingw\minidb.exe --no-color data\stage3.mdb
 ```
 
 ```
-MiniDB 0.1.0 · SQL-фронтенд и REPL · Debug
-БД: data\demo.mdb · каталог в памяти (хранение — этап 3)
+MiniDB 0.1.0 · storage engine · Debug
+БД: data\stage3.mdb · страниц: 3 · буферный пул: 16384 стр.
 Подсказка: .help — команды, .quit — выход
 
 minidb>
@@ -129,73 +148,16 @@ minidb>
 Ввести:
 
 ```
-CREATE TABLE users (
-    id INT PRIMARY KEY,
-    name VARCHAR(50) NOT NULL
-);
+INSERT INTO users (id, name, age) VALUES (5, 'Дина', 33);
+SELECT * FROM users;
+.quit
 ```
 
-После первой строки приглашение меняется на `minidb->`, после `);` печатается:
+`INSERT` добавит строку, `SELECT` покажет пять строк. После `.quit` и повторного
+запуска строка Дина останется на месте.
 
-```
-OK  CREATE TABLE users  ·  колонок 2  ·  таблица добавлена в каталог  ·  0.000 c
-```
-
-Затем:
-
-```
-minidb> .tables
-Таблицы (1):
-  users  ·  колонок 2
-
-minidb> .schema users
-CREATE TABLE users (
-    id    INT          PRIMARY KEY,
-    name  VARCHAR(50)  NOT NULL
-);
-
-minidb> DESCRIBE users;
-CREATE TABLE users (
-    id    INT          PRIMARY KEY,
-    name  VARCHAR(50)  NOT NULL
-);
-OK  DESCRIBE users  ·  колонок 2  ·  0.000 c
-
-minidb> .history
-minidb> .quit
-```
-
-**Что сказать:** «REPL накапливает ввод до `;`, каталог доступен через `.tables`
-и `.schema`, а `DESCRIBE` делает то же самое обычной SQL-командой».
-
----
-
-## 5. Ошибка отсутствующей таблицы и код возврата
-
-```bat
-build-mingw\minidb.exe --no-color -c "DESCRIBE missing;" data\demo.mdb
-echo %errorlevel%
-```
-
-```
-ОШИБКА E-TABLE-01: таблица "missing" не найдена
-1
-```
-
-Ошибка разбора по-прежнему показывает позицию:
-
-```bat
-build-mingw\minidb.exe --no-color -c "SELECT * FROM;" data\demo.mdb
-```
-
-```
-ОШИБКА E-PARSE-01: строка 1, позиция 14: ожидалось имя таблицы после FROM, получено ';'
-  SELECT * FROM;
-               ^
-```
-
-**Что сказать:** «Ошибки DDL и ошибки разбора — разные коды, но обе содержат понятное
-объяснение. Процесс возвращает 1, чтобы скрипты и CI могли реагировать».
+**Что сказать:** «REPL работает с настоящей базой: многострочный ввод,
+история, `.tables`, `.schema`, `INSERT`, `SELECT` и `COUNT`».
 
 ---
 
@@ -221,33 +183,30 @@ build-mingw\minidb_tests.exe
 ```
 
 ```
-[ RUN      ] ddl.create_table_adds_to_catalog
-[       OK ] ddl.create_table_adds_to_catalog (0 ms)
 ...
-Итого: 134 пройдено, 0 провалено (1 ms)
+Итого: 174 пройдено, 0 провалено (2532 ms)
 ```
 
-**Что сказать:** «134 теста: 80 с этапов 0–1 и 54 новых. Новые проверяют схему,
-каталог, DDL-исполнитель и преобразования значений».
+**Что сказать:** «174 теста: 134 с этапов 0–2 и 40 новых. Новые проверяют
+страницы, DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер,
+Database и приёмку на 100 000 строк».
 
 ---
 
-## 7. Тесты по группам
+## 7. Приёмка этапа: 100 000 строк и перезапуск
 
 ```bat
-build-mingw\minidb_tests.exe --filter=schema
-build-mingw\minidb_tests.exe --filter=catalog
-build-mingw\minidb_tests.exe --filter=ddl
+build-mingw\minidb_tests.exe --filter=storage_stress
 ```
 
-Печатают только выбранную группу и итог вида `Итого: N пройдено, 0 провалено`.
-Полный список:
-
-```bat
-build-mingw\minidb_tests.exe --list
+```
+[ RUN      ] storage_stress.insert_100k_and_reopen
+[       OK ] storage_stress.insert_100k_and_reopen (2372 ms)
+Итого: 1 пройдено, 0 провалено, 173 пропущено (2372 ms)
 ```
 
-**Важно:** фильтр ищет подстроку во всём имени теста.
+Тест вставляет 100 000 строк, закрывает файл, открывает его снова и проверяет
+`COUNT(*) = 100000`. В Release-сборке это занимает около 0.23 секунды.
 
 ---
 
@@ -259,23 +218,25 @@ cmake --build build-werror -j
 build-werror\minidb_tests.exe
 ```
 
-Ожидаемо: сборка без предупреждений и `134 пройдено, 0 провалено`.
+Ожидаемо: сборка без предупреждений и `174 пройдено, 0 провалено`.
 
-**Что сказать:** «Флаг `MINIDB_WERROR=ON` превращает любое предупреждение компилятора
-в ошибку. Release-сборка проходит — значит, код чистый».
+**Что сказать:** «Флаг `MINIDB_WERROR=ON` превращает любое предупреждение
+компилятора в ошибку. Release-сборка проходит — код чистый».
 
 ---
 
 ## 9. Порядок демонстрации на 3 минуты
 
 1. `--version` — 5 секунд: программа собирается и запускается.
-2. `-f tests\sql\stage2_demo.sql` — 30 секунд: `CREATE TABLE`, `DESCRIBE`, `DROP TABLE`.
-3. `data\demo.mdb < tests\sql\stage2_repl_input.txt` — 30 секунд: `.tables`, `.schema`,
-   дубликат таблицы и отсутствующая таблица.
-4. Интерактивный запуск и многострочный `CREATE TABLE` — 20 секунд: приглашение
-   `minidb>` / `minidb->`.
-5. `scripts\test.bat` — 30 секунд: 134 теста, все зелёные.
-6. Показать `CHANGELOG.md` и `docs/defense.md` — 30 секунд: видно план и порядок работы.
+2. `-f tests\sql\stage3_demo.sql` — 40 секунд: создание, `INSERT` с `DEFAULT`,
+   `SELECT *`, список колонок и `COUNT(*)`.
+3. `-f tests\sql\stage3_reopen.sql` — 20 секунд: **новый процесс** читает те же
+   данные из файла.
+4. `data\stage3.mdb < tests\sql\stage3_repl_input.txt` — 20 секунд: `.tables`,
+   `.schema`, число строк.
+5. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
+6. `scripts\test.bat` — 30 секунд: 174 теста, все зелёные.
+7. Показать `CHANGELOG.md`, `docs/storage-format.md` — 30 секунд.
 
 Итого около 2–3 минут без спешки.
 
@@ -283,16 +244,18 @@ build-werror\minidb_tests.exe
 
 ## 10. Чего сейчас нет (чтобы не обещать лишнего)
 
-- Таблицы живут только в памяти: после выхода каталог пуст, файл БД не создаётся.
-- Нет строк: `INSERT` и `SELECT` пока только разбираются, исполнение — этапы 3–4.
-- Нет индексов: `.tables` показывает число колонок, а не строк и индексов.
-- Нет `ALTER TABLE`, `DROP TABLE IF EXISTS`, `CREATE INDEX`, внешних ключей и `CHECK`.
-- `DEFAULT` ограничен константной арифметикой; функции в `DEFAULT` запрещены.
-- `ORDER BY`, `GROUP BY`, `LIMIT`, `JOIN`, `UPDATE`, `DELETE` ещё не разбираются.
-- Нет транзакций и WAL — этап 7.
+- Нет `WHERE`, `ORDER BY`, `LIMIT`, `UPDATE`, `DELETE`, `JOIN`, `GROUP BY` —
+  это этапы 4–6. `SELECT` умеет `*`, список колонок, `COUNT` и константы.
+- Нет индексов: любой `SELECT` — полное сканирование (этап 5).
+- Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill` —
+  этап 7. При штатном закрытии данные сохраняются.
+- `DROP TABLE` убирает таблицу из каталога, но не освобождает её страницы
+  в файле (этап 4).
+- Один процесс: блокировок и конкурентного доступа нет (этап 8).
 
-Если спросят «а данные сохраняются?» — честный ответ: «пока нет, каталог в памяти;
-хранение в файле начинается на этапе 3».
+Если спросят «а если убить процесс во время записи?» — честный ответ:
+«Пока это не гарантируется: WAL и восстановление — этап 7. Штатное закрытие
+данные сохраняет, и это проверено тестом на 100 000 строк».
 
 ---
 
@@ -302,8 +265,10 @@ build-werror\minidb_tests.exe
 |---------|---------|-------------|
 | `cmake` не найден | CMake не в `PATH` | добавить `C:\Program Files\CMake\bin` в `PATH` |
 | Ошибка генератора в `build/` | IDE создала каталог с другим генератором | собирать в `build-mingw` (так делают скрипты) |
-| Ошибка про `build-werror` из другого пути | остался старый `CMakeCache.txt` | удалить `build-werror` и пересоздать |
-| `E-TABLE-02` на `CREATE TABLE` | таблица с таким именем уже есть в сессии | выбрать другое имя или `DROP TABLE` |
-| `E-TABLE-01` на `DESCRIBE` | таблица не создана в этой сессии | сначала `CREATE TABLE` |
+| `E-IO-03` при `--create` | файл уже существует | удалить файл или запустить без `--create` |
+| `E-IO-04` при открытии | файл повреждён или это не БД MiniDB | удалить файл и создать заново |
+| `E-TABLE-01` на `SELECT` | таблица не создана в этом файле | сначала `CREATE TABLE` |
+| `E-CONST-02` на `INSERT` | не заполнена `NOT NULL` колонка без `DEFAULT` | указать значение или добавить `DEFAULT` |
+| `E-PAGE-01` | строка не помещается в страницу | уменьшить `VARCHAR(n)` |
 | Порядок `OK` и `ОШИБКА` странный | stdout и stderr — разные потоки | перенаправить оба в файл: `> out.txt 2>&1` |
 | Тесты не найдены в `ctest` | тесты отключены при конфигурации | `-DMINIDB_BUILD_TESTS=ON` (по умолчанию включены) |

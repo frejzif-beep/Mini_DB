@@ -1,13 +1,12 @@
 // MiniDB — реализация консольного REPL
 //
-//  Многострочный ввод до `;`, мета-команды (.help/.quit/.history/.read),
-//  разбор SQL парсером и понятные итоги: "OK ..." либо "ОШИБКА ...".
-//  Исполнение запросов и каталог появятся на этапах 2–4, поэтому сейчас
-//  REPL честно сообщает, что запрос успешно разобран.
+//  Многострочный ввод до `;`, мета-команды (.help/.quit/.history/.read/
+//  .tables/.schema), разбор SQL парсером и выполнение через Database.
+//  SELECT печатается ASCII-таблицей, остальные запросы — строкой OK/ОШИБКА.
 
 #include "minidb/cli/repl.hpp"
 
-#include "minidb/exec/ddl_executor.hpp"
+#include "minidb/exec/table_printer.hpp"
 #include "minidb/sql/ast.hpp"
 #include "minidb/sql/parser.hpp"
 #include "minidb/version.hpp"
@@ -21,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace minidb::cli {
@@ -147,54 +147,36 @@ std::vector<std::string> split_statements(std::string_view text) {
     return result;
 }
 
-/// Краткое описание разобранной инструкции для строки "OK ...".
-std::string statement_summary(const sql::Statement& statement) {
-    switch (statement.kind()) {
-        case sql::StatementKind::CreateTable: {
-            const auto& create = static_cast<const sql::CreateTableStmt&>(statement);
-            return std::format("CREATE TABLE {}  ·  колонок {}", create.table,
-                               create.columns.size());
-        }
-        case sql::StatementKind::DropTable: {
-            const auto& drop = static_cast<const sql::DropTableStmt&>(statement);
-            return std::format("DROP TABLE {}", drop.table);
-        }
-        case sql::StatementKind::DescribeTable: {
-            const auto& describe = static_cast<const sql::DescribeStmt&>(statement);
-            return std::format("DESCRIBE {}", describe.table);
-        }
-        case sql::StatementKind::Insert: {
-            const auto& insert = static_cast<const sql::InsertStmt&>(statement);
-            return std::format("INSERT {}  ·  строк {}  ·  разбор успешен (исполнение — этап 3)",
-                               insert.table, insert.rows.size());
-        }
-        case sql::StatementKind::Select: {
-            const auto& select = static_cast<const sql::SelectStmt&>(statement);
-            std::string from = select.has_from ? std::format("  ·  FROM {}", select.from_table)
-                                               : std::string{"  ·  без FROM"};
-            return std::format("SELECT  ·  выражений {}{}  ·  разбор успешен (исполнение — этап 4)",
-                               select.items.size(), from);
-        }
-    }
-    return "запрос разобран";
-}
-
 }  // namespace
 
 /// Создать REPL.
 Repl::Repl(ReplOptions options) : options_(std::move(options)) {}
 
+/// Открыть файл БД.
+Status Repl::open_database() {
+    if (options_.db_path.empty()) {
+        return Status::error(StatusCode::InvalidArgument, "не указан путь к файлу БД");
+    }
+
+    auto opened = Database::open(options_.db_path, options_.create,
+                                 options_.buffer_pool_mb * 1024 * 1024);
+    if (!opened.ok()) {
+        return opened.status();
+    }
+    database_ = std::move(opened).value();
+    return Status::success();
+}
+
 /// Напечатать баннер сессии.
 void Repl::print_banner() const {
-    std::cout << kProjectName << ' ' << version_string() << " · SQL-фронтенд и REPL · "
-              << kBuildType << '\n';
-    std::cout << "БД: " << options_.db_path;
-    if (options_.create) {
-        std::cout << " · режим создания (файл появится на этапе 3)";
+    std::cout << kProjectName << ' ' << version_string() << " · storage engine · " << kBuildType
+              << '\n';
+    if (database_) {
+        std::cout << "БД: " << database_->path() << " · страниц: " << database_->page_count()
+                  << " · буферный пул: " << database_->buffer_pool_pages() << " стр.\n";
     } else {
-        std::cout << " · каталог в памяти (хранение — этап 3)";
+        std::cout << "БД: " << options_.db_path << " · не открыта\n";
     }
-    std::cout << '\n';
     std::cout << "Подсказка: .help — команды, .quit — выход\n\n";
 }
 
@@ -209,9 +191,10 @@ void Repl::print_help() const {
                  "  .quit | .exit      выход\n\n"
                  "SQL, который уже работает:\n"
                  "  CREATE TABLE ...;  DROP TABLE ...;  DESCRIBE ...;\n"
-                 "SQL, который пока только разбирается:\n"
-                 "  INSERT INTO ...;  SELECT ...;\n"
-                 "Хранение и выполнение запросов появятся на этапах 3–4.\n";
+                 "  INSERT INTO ... VALUES (...);\n"
+                 "  SELECT * FROM t;  SELECT id, name FROM t;\n"
+                 "  SELECT COUNT(*) FROM t;\n"
+                 "WHERE, ORDER BY, UPDATE и DELETE появятся на этапе 4.\n";
 }
 
 /// История запросов сессии.
@@ -228,25 +211,40 @@ void Repl::print_history() const {
 
 /// Список таблиц каталога.
 void Repl::print_tables() const {
-    if (catalog_.table_count() == 0) {
+    if (!database_) {
+        std::cout << "База не открыта.\n";
+        return;
+    }
+
+    const Catalog& catalog = database_->catalog();
+    if (catalog.table_count() == 0) {
         std::cout << "Таблиц пока нет.\n";
         return;
     }
 
-    std::cout << "Таблицы (" << catalog_.table_count() << "):\n";
-    for (const std::string& name : catalog_.table_names()) {
-        auto table = catalog_.find_table(name);
-        if (table.ok()) {
-            std::cout << std::format("  {}  ·  колонок {}\n", table.value()->name,
-                                     table.value()->schema.size());
+    std::cout << "Таблицы (" << catalog.table_count() << "):\n";
+    for (const std::string& name : catalog.table_names()) {
+        auto table = catalog.find_table(name);
+        if (!table.ok()) {
+            continue;
         }
+        auto rows = database_->row_count(name);
+        const std::string rows_text = rows.ok() ? std::to_string(rows.value()) : "?";
+        std::cout << std::format("  {}  ·  колонок {}  ·  строк {}\n", table.value()->name,
+                                 table.value()->schema.size(), rows_text);
     }
 }
 
 /// Схема одной таблицы или всех таблиц.
 void Repl::print_schema(std::string_view table) const {
+    if (!database_) {
+        std::cout << "База не открыта.\n";
+        return;
+    }
+
+    const Catalog& catalog = database_->catalog();
     if (!table.empty()) {
-        auto found = catalog_.find_table(table);
+        auto found = catalog.find_table(table);
         if (!found.ok()) {
             print_error(found.status());
             return;
@@ -255,13 +253,13 @@ void Repl::print_schema(std::string_view table) const {
         return;
     }
 
-    if (catalog_.table_count() == 0) {
+    if (catalog.table_count() == 0) {
         std::cout << "Таблиц пока нет.\n";
         return;
     }
 
-    for (const std::string& name : catalog_.table_names()) {
-        auto found = catalog_.find_table(name);
+    for (const std::string& name : catalog.table_names()) {
+        auto found = catalog.find_table(name);
         if (found.ok()) {
             std::cout << found.value()->schema.to_sql(found.value()->name);
         }
@@ -340,35 +338,68 @@ bool Repl::execute_statement_text(std::string_view statement) {
         sql += ';';
     }
 
+    if (!database_) {
+        print_error(Status::error(StatusCode::Internal, "база данных не открыта"));
+        return false;
+    }
+
     const auto start = std::chrono::steady_clock::now();
     auto parsed = sql::Parser::parse(sql);
-    const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-
     if (!parsed.ok()) {
         print_error(parsed.status());
         return false;
     }
 
     const sql::Statement& parsed_statement = *parsed.value();
-    const bool is_ddl = parsed_statement.kind() == sql::StatementKind::CreateTable ||
-                        parsed_statement.kind() == sql::StatementKind::DropTable ||
-                        parsed_statement.kind() == sql::StatementKind::DescribeTable;
-    if (is_ddl) {
-        auto result = exec::execute_ddl(catalog_, parsed_statement);
-        if (!result.ok()) {
-            print_error(result.status());
-            return false;
+
+    switch (parsed_statement.kind()) {
+        case sql::StatementKind::CreateTable:
+        case sql::StatementKind::DropTable:
+        case sql::StatementKind::DescribeTable: {
+            auto result = database_->execute_ddl(parsed_statement);
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!result.ok()) {
+                print_error(result.status());
+                return false;
+            }
+            if (!result.value().output.empty()) {
+                std::cout << result.value().output;
+            }
+            print_ok(result.value().summary, seconds);
+            return true;
         }
-        if (!result.value().output.empty()) {
-            std::cout << result.value().output;
+
+        case sql::StatementKind::Insert: {
+            const auto& insert = static_cast<const sql::InsertStmt&>(parsed_statement);
+            auto result = database_->execute_insert(insert);
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!result.ok()) {
+                print_error(result.status());
+                return false;
+            }
+            print_ok(result.value().summary, seconds);
+            return true;
         }
-        print_ok(result.value().summary, seconds);
-        return true;
+
+        case sql::StatementKind::Select: {
+            const auto& select = static_cast<const sql::SelectStmt&>(parsed_statement);
+            auto result = database_->execute_select(select);
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!result.ok()) {
+                print_error(result.status());
+                return false;
+            }
+            std::cout << format::format_table(result.value().headers, result.value().rows);
+            print_ok(result.value().summary, seconds);
+            return true;
+        }
     }
 
-    print_ok(statement_summary(parsed_statement), seconds);
-    return true;
+    print_error(Status::error(StatusCode::NotImplemented, "неизвестный вид инструкции"));
+    return false;
 }
 
 /// Выполнить одну SQL-инструкцию (режим -c).
@@ -411,6 +442,11 @@ int Repl::run_script_file(const std::string& path) {
 /// Интерактивный цикл REPL.
 int Repl::run() {
     std::signal(SIGINT, handle_sigint);
+
+    if (!database_) {
+        print_error(Status::error(StatusCode::Internal, "база данных не открыта"));
+        return 2;
+    }
 
     if (options_.interactive) {
         print_banner();

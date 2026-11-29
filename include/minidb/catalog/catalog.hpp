@@ -1,16 +1,19 @@
-// MiniDB — каталог таблиц (в памяти)
+// MiniDB — каталог таблиц
 //
 //  Хранит таблицы по имени, ищет их без учёта регистра, проверяет
-//  дубликаты и валидирует схему при создании. На этапе 2 каталог живёт
-//  только в памяти; сохранение в системные страницы будет на этапе 3.
+//  дубликаты и валидирует схему при создании. Умеет сериализоваться
+//  в системные страницы файла БД и загружаться обратно при открытии.
 
 #pragma once
 
 #include "minidb/catalog/schema.hpp"
+#include "minidb/common/constants.hpp"
 #include "minidb/common/result.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +24,7 @@ namespace minidb {
 struct TableInfo {
     std::string name;
     Schema schema;
+    std::uint32_t first_page_id = kInvalidPageId;  ///< первая страница TableHeap
 };
 
 /// Каталог таблиц.
@@ -46,6 +50,15 @@ public:
 
     /// Все таблицы в порядке создания.
     [[nodiscard]] const std::vector<TableInfo>& tables() const noexcept { return tables_; }
+
+    /// Запомнить первую страницу таблицы (нужно для персистентности).
+    [[nodiscard]] Status set_first_page_id(std::string_view name, std::uint32_t page_id);
+
+    /// Сериализовать каталог в байты для системных страниц.
+    [[nodiscard]] std::vector<std::uint8_t> serialize() const;
+
+    /// Загрузить каталог из байтов; при повреждении — FileCorrupted.
+    [[nodiscard]] Status deserialize(std::span<const std::uint8_t> data);
 
 private:
     /// Индекс таблицы по имени без учёта регистра.

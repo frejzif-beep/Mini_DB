@@ -534,3 +534,234 @@ build-werror\minidb_tests.exe
 `SlottedPage`, буферный пул, `TableHeap`, кодирование кортежей с `NULL`-битмапом
 и `VARCHAR`, сохранение каталога в системные страницы, реальные `INSERT` и
 `SELECT * FROM t`, а также ASCII-таблица вывода с учётом ширины UTF-8.
+
+---
+
+## Этап 3 — Storage engine и персистентность (2026-11-29) — готово
+
+### Коротко
+
+Появился настоящий движок хранения. Данные больше не живут в памяти сессии:
+`INSERT` пишет строки в страницы файла `*.mdb`, `SELECT *` читает их обратно,
+а каталог таблиц сохраняется в системных страницах. После закрытия и повторного
+запуска процесса таблицы и строки на месте. Работают `SELECT *`, список колонок,
+`COUNT(*)`, `COUNT(col)`, `DEFAULT` и проверки `NOT NULL`/типов. `WHERE`,
+`ORDER BY`, `UPDATE` и `DELETE` по-прежнему этап 4.
+
+### Что сделано
+
+1. **`DiskManager`.** Один файл БД, страницы по 4096 байт, little-endian.
+   Страница 0 — заголовок с magic `MINIDB01`, версией формата, числом страниц
+   и корнем каталога. `read_page`/`write_page` проверяют границы, `allocate_page`
+   растит файл, `flush` делает `fflush` + `fsync` (`_commit` на Windows).
+   Каждая страница снабжается CRC32; при чтении checksum проверяется, поэтому
+   повреждённый файл даёт `E-IO-04`, а не молчаливые мусорные данные.
+
+2. **`Page` и `SlottedPage`.** Общий 32-байтный заголовок: `page_id`, `lsn`,
+   тип, число слотов, указатель свободного места, ссылка на следующую страницу
+   и checksum. Слоты растут вправо, кортежи — влево. Поддерживаются вставка,
+   чтение, удаление (пометка `deleted`) и компактизация; при нехватке места
+   возвращается `E-PAGE-01` (`PageFull`).
+
+3. **`BufferPoolManager`.** Кэш фиксированного размера, `pin/unpin`, dirty-флаги,
+   вытеснение Clock с битом referenced. Закреплённую страницу вытеснить нельзя:
+   если все кадры заняты, возвращается `E-BUF-01`. Грязные страницы пишутся
+   перед вытеснением и по `flush_all`.
+
+4. **`TableHeap` + `FreeSpaceMap`.** Цепочка страниц таблицы через
+   `next_page_id`. `FreeSpaceMap` хранит оценку свободного места по страницам
+   и находит первую подходящую; при открытии карта строится заново обходом
+   цепочки. `TableHeap` умеет вставлять кортеж, сканировать, считать строки
+   и удалять по `RID`.
+
+5. **`TupleCodec`.** Кортеж = null-битмап + значения. `INT` (4 Б), `BIGINT` и
+   `DOUBLE` (8 Б), `BOOL` (1 Б), `VARCHAR` (uint32-длина + байты). Кодирование
+   приводит значения к типу колонки, проверяет `NOT NULL` и длину `VARCHAR(n)`
+   в символах UTF-8.
+
+6. **Каталог на диске.** `Catalog::serialize/deserialize` сохраняет имена таблиц,
+   схемы, ограничения, `DEFAULT` и `first_page_id` таблицы. Каталог лежит
+   в цепочке системных страниц; корень хранится в заголовке БД. При открытии
+   каталог загружается, для каждой таблицы создаётся `TableHeap`.
+
+7. **`Database`.** Собирает вместе `DiskManager`, буферный пул, каталог и heap'ы.
+   Выполняет DDL (с сохранением каталога), `INSERT` (сначала проверяет и кодирует
+   все строки, затем пишет) и `SELECT`: `*`, список колонок, `COUNT(*)`,
+   `COUNT(col)`, `SELECT` констант без `FROM`. `WHERE` и `DISTINCT` честно
+   сообщают, что появятся на этапе 4.
+
+8. **ASCII-форматтер.** Таблицы из `+ - |`, числа выравниваются вправо, строки
+   влево, `NULL` печатается словом `NULL`. Учитывается отображаемая ширина
+   UTF-8 (кириллица = 1 знакоместо), длинные значения обрезаются с `…`
+   до 40 символов.
+
+9. **REPL и `main`.** REPL открывает реальный файл БД, печатает число страниц и
+   размер пула, выполняет DDL/INSERT/SELECT, `.tables` показывает число колонок
+   и строк, `.schema` печатает схему. `--create` требует новый файл; без флага
+   существующий файл открывается, отсутствующий создаётся.
+
+10. **Тесты.** Добавлено 40 тестов: страница (6), DiskManager (4), буферный пул (4),
+    TableHeap (5), TupleCodec (7), форматтер (6), Database (7) и приёмочный
+    стресс-тест на 100 000 строк (1). Всего — **174 теста**, все зелёные в Debug
+    и Release с `-DMINIDB_WERROR=ON`.
+
+11. **Демо-файлы.** `tests/sql/stage3_demo.sql` создаёт таблицу, вставляет строки
+    с `DEFAULT`, печатает `SELECT *`, список колонок и `COUNT(*)`.
+    `tests/sql/stage3_reopen.sql` и `tests/sql/stage3_repl_input.txt` проверяют
+    чтение после перезапуска, `.tables` и `.schema`.
+
+### Новые и изменённые файлы
+
+| Файл | Что делает |
+|------|------------|
+| `include/minidb/common/constants.hpp` | размер страницы, служебные смещения, `kInvalidPageId` |
+| `include/minidb/common/byte_io.hpp` | little-endian чтение/запись, `ByteWriter`/`ByteReader` |
+| `include/minidb/storage/checksum.hpp`, `src/storage/checksum.cpp` | CRC32 и checksum страницы |
+| `include/minidb/storage/page.hpp`, `src/storage/page.cpp` | страница 4 КБ и доступ к заголовку |
+| `include/minidb/storage/slotted_page.hpp`, `src/storage/slotted_page.cpp` | слоты, вставка/чтение/удаление/компактизация |
+| `include/minidb/storage/disk_manager.hpp`, `src/storage/disk_manager.cpp` | файл `*.mdb`, заголовок, страницы, fsync |
+| `include/minidb/storage/buffer_pool.hpp`, `src/storage/buffer_pool.cpp` | кэш страниц, pin/unpin, Clock, dirty |
+| `include/minidb/storage/free_space_map.hpp`, `src/storage/free_space_map.cpp` | поиск страницы с местом |
+| `include/minidb/storage/table_heap.hpp`, `src/storage/table_heap.cpp` | цепочка страниц таблицы, scan/count/delete |
+| `include/minidb/storage/tuple_codec.hpp`, `src/storage/tuple_codec.cpp` | кодирование кортежей по схеме |
+| `include/minidb/exec/constant_evaluator.hpp`, `src/exec/constant_evaluator.cpp` | константные выражения для DEFAULT и INSERT |
+| `include/minidb/exec/database.hpp`, `src/exec/database.cpp` | открытие БД, DDL/INSERT/SELECT, каталог на диске |
+| `include/minidb/exec/query_result.hpp` | результаты INSERT/SELECT |
+| `include/minidb/exec/table_printer.hpp`, `src/exec/table_printer.cpp` | ASCII-таблицы и UTF-8-ширина |
+| `include/minidb/catalog/catalog.hpp`, `src/catalog/catalog.cpp` | `first_page_id`, сериализация каталога (изменены) |
+| `include/minidb/common/status.hpp` | код `PageFull` / `E-PAGE-01` (изменён) |
+| `include/minidb/cli/repl.hpp`, `src/cli/repl.cpp` | работа с Database, `.tables` с числом строк (изменены) |
+| `src/main.cpp` | открытие БД и код возврата 2 при ошибке файла (изменён) |
+| `tests/test_utils.hpp` | `TempFile` для тестов хранилища |
+| `tests/unit/test_page.cpp` | 6 тестов страницы |
+| `tests/unit/test_disk_manager.cpp` | 4 теста DiskManager |
+| `tests/unit/test_buffer_pool.cpp` | 4 теста буферного пула |
+| `tests/unit/test_table_heap.cpp` | 5 тестов TableHeap |
+| `tests/unit/test_tuple_codec.cpp` | 7 тестов кодекa кортежей |
+| `tests/unit/test_table_printer.cpp` | 6 тестов форматтера |
+| `tests/unit/test_database.cpp` | 7 сквозных тестов Database |
+| `tests/unit/test_storage_stress.cpp` | приёмка: 100 000 строк и перезапуск |
+| `tests/sql/stage3_demo.sql` | демонстрационный SQL этапа 3 |
+| `tests/sql/stage3_reopen.sql` | чтение данных после перезапуска |
+| `tests/sql/stage3_repl_input.txt` | сессия `.tables`/`.schema` |
+| `docs/storage-format.md` | описание формата страниц, кортежей и каталога |
+| `PLAN.md` | этап 3 отмечен выполненным |
+| `CHANGELOG.md` | эта запись |
+| `docs/defense.md` | текст защиты обновлён под этап 3 |
+| `README.md` | актуальный статус и примеры INSERT/SELECT |
+| `docs/demo.md` | ручной сценарий проверки этапа 3 |
+
+### Как проверить
+
+```bat
+scripts\test.bat
+```
+
+Ожидаемо: `Итого: 174 пройдено, 0 провалено`, затем `Все тесты пройдены.`
+Приёмочный тест `storage_stress.insert_100k_and_reopen` в Debug занимает около
+2.4 секунды, в Release — около 0.23 секунды.
+
+Создание и чтение данных:
+
+```bat
+del data\stage3.mdb
+build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_demo.sql
+```
+
+```
+OK  CREATE TABLE users  ·  колонок 4  ·  таблица добавлена в каталог  ·  0.003 c
+OK  INSERT users  ·  строк вставлено 3  ·  0.001 c
+OK  INSERT users  ·  строк вставлено 1  ·  0.000 c
++----+-------+-----+--------+
+| id | name  | age | active |
++----+-------+-----+--------+
+|  1 | Анна  |  30 | TRUE   |
+|  2 | Борис |  41 | TRUE   |
+|  3 | Вера  |  25 | TRUE   |
+|  4 | Глеб  |  18 | TRUE   |
++----+-------+-----+--------+
+OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+...
+OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+```
+
+Повторный запуск на том же файле:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_reopen.sql
+```
+
+Печатает те же 4 строки и `COUNT(*) = 4` — данные пережили перезапуск.
+
+Каталог и схема:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage3.mdb < tests\sql\stage3_repl_input.txt
+```
+
+```
+Таблицы (1):
+  users  ·  колонок 4  ·  строк 4
+CREATE TABLE users (
+    id      INT          PRIMARY KEY,
+    name    VARCHAR(50)  NOT NULL,
+    age     INT          DEFAULT 18,
+    active  BOOL         DEFAULT TRUE
+);
+```
+
+Строгая сборка без предупреждений:
+
+```bat
+cmake -S . -B build-werror -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror -j
+build-werror\minidb_tests.exe
+```
+
+Ожидаемо: сборка без предупреждений и `174 пройдено, 0 провалено`.
+
+### Решения и почему так
+
+- **Одна страница — 4096 байт, один файл `*.mdb`.** Это стандартный размер
+  страницы, он удобен для кэша и диска; один файл проще копировать и открывать.
+- **Slotted-страница.** Позволяет хранить строки разной длины (`VARCHAR`),
+  удалять их и переиспользовать место без перезаписи всей таблицы.
+- **CRC32 у каждой страницы.** Дешёвая проверка целостности: битый файл
+  обнаруживается при чтении, а не превращается в случайные значения.
+- **Clock, а не LRU-K.** Для этапа 3 нужен простой и предсказуемый алгоритм
+  вытеснения; Clock даёт хорошее поведение при меньшей сложности. LRU-K можно
+  добавить позже без изменения интерфейса.
+- **`FreeSpaceMap` строится заново при открытии.** Не нужно хранить её на диске
+  и синхронизировать: цепочка страниц и так содержит всё необходимое.
+- **Каталог — отдельная цепочка страниц.** Схемы меняются редко, поэтому
+  сериализовать каталог целиком проще и надёжнее, чем обновлять отдельные
+  системные таблицы. Корень каталога лежит в заголовке БД.
+- **`INSERT` сначала проверяет и кодирует все строки.** Ошибка в одной строке
+  не оставляет половину `INSERT` в таблице (атомарность транзакций появится
+  на этапе 7).
+- **Каталог сохраняется после DDL и при закрытии.** `INSERT` только помечает
+  каталог грязным, иначе 100 000 отдельных вставок писали бы каталог 100 000 раз.
+- **`COUNT(*)` без декодирования строк.** Для приёмки на 100 000 строк достаточно
+  посчитать живые слоты; `COUNT(col)` декодирует только нужную колонку.
+- **Форматтер в ядре, а не в CLI.** Так его можно тестировать unit-тестами вместе
+  с остальными модулями.
+
+### Ограничения этапа
+
+- Нет `WHERE`, `ORDER BY`, `LIMIT`, `UPDATE`, `DELETE`, `JOIN`, `GROUP BY` —
+  это этапы 4–6. `SELECT` поддерживает `*`, список колонок, `COUNT` и константы.
+- Нет индексов: любой `SELECT` — seq scan (этап 5).
+- Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill`
+  появятся на этапе 7. При аварийном завершении во время записи возможна потеря
+  последних изменений; при штатном закрытии данные сохраняются.
+- `DROP TABLE` удаляет таблицу из каталога, но не освобождает её страницы
+  в файле (освобождение — этап 4).
+- Один процесс/одно подключение: блокировок и конкурентного доступа нет (этап 8).
+- `DEFAULT` по-прежнему ограничен константной арифметикой.
+
+### Что дальше
+
+**Этап 4 — полноценный DML-исполнитель:** `WHERE` со всеми операторами
+(`NULL`, `LIKE`, `IN`, `BETWEEN`), `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`,
+`UPDATE` и `DELETE`, `Binder` для проверки типов, `.stats` и `EXPLAIN`,
+а также освобождение страниц при `DROP TABLE`.
