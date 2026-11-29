@@ -3,7 +3,7 @@
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
 B+Tree-индексы, транзакции с WAL и восстановлением после сбоя, консольный REPL.
 
-**Этап 3 завершён. Следующий этап — 4 (полноценный DML-исполнитель).**
+**Этап 4 завершён. Следующий этап — 5 (B+Tree-индексы).**
 
 ## Что уже работает
 
@@ -11,23 +11,32 @@ B+Tree-индексы, транзакции с WAL и восстановлени
 - Модуль `common`: коды ошибок `Status`, `Result<T>`, типы `TypeId`, значения `Value`,
   потокобезопасный логгер с уровнями, преобразования типов, byte I/O и CRC32.
 - SQL-фронтенд: лексер, парсер рекурсивным спуском, AST для `CREATE TABLE`, `DROP TABLE`,
-  `DESCRIBE`, `INSERT`, `SELECT` и выражений; ошибки с кодом, строкой, позицией и `^`.
+  `DESCRIBE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `EXPLAIN` и выражений;
+  ошибки с кодом, строкой, позицией и `^`.
 - Каталог таблиц: `CREATE TABLE` / `DROP TABLE` / `DESCRIBE`, проверки DDL,
   `DEFAULT`, `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `VARCHAR(n)`.
 - **Storage engine:** файл `*.mdb`, страницы 4 КБ, slotted-страницы, CRC32,
-  `DiskManager`, буферный пул с Clock-вытеснением, `TableHeap`, `FreeSpaceMap`.
+  `DiskManager`, буферный пул с Clock-вытеснением, `TableHeap`, `FreeSpaceMap`,
+  free list и переиспользование страниц после `DROP TABLE`.
 - **Персистентность:** каталог и строки сохраняются в файл и читаются после
-  перезапуска процесса. `INSERT` реально пишет данные, `SELECT * FROM t` и
-  `SELECT COUNT(*) FROM t` читают их обратно.
+  перезапуска процесса. `INSERT`, `UPDATE` и `DELETE` меняют данные на диске.
+- **DML-исполнитель:** `WHERE` со всей SQL-логикой (`AND/OR/NOT`, сравнения,
+  `IS NULL`, `LIKE`/`NOT LIKE`, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`),
+  `ORDER BY` по нескольким колонкам, `LIMIT/OFFSET`, `DISTINCT`, `UPDATE` и
+  `DELETE`, функции `LOWER`, `UPPER`, `LENGTH`, `ABS`.
+- **`Binder` и `EXPLAIN`:** проверка колонок и типов до выполнения, дерево плана
+  (`SeqScan`, `Filter`, `Project`, `Sort`, `Distinct`, `Limit`, `Update`, `Delete`),
+  `.stats` с временем, страницами и попаданиями в кэш, `.explain on|off`.
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
-  `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.quit`;
-  режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 174 unit-теста на `Status`, `Result`, `Value`, `TypeId`,
-  логирование, лексер, парсер, схему, каталог, DDL, страницы, DiskManager,
-  буферный пул, TableHeap, кодек кортежей, форматтер и Database.
+  `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.stats`,
+  `.explain`, `.quit`; режимы `-c` и `-f`.
+- Тестовый микро-фреймворк и 214 unit-тестов на `Status`, `Result`, `Value`,
+  `TypeId`, логирование, лексер, парсер, схему, каталог, DDL, страницы,
+  DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
+  вычислитель выражений и Database.
 
-DDL и `INSERT`/`SELECT` уже выполняются на реальном файле. `WHERE`, `ORDER BY`,
-`UPDATE` и `DELETE` — этап 4, индексы — этап 5, транзакции и WAL — этап 7.
+DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле.
+Индексы — этап 5, агрегация и `JOIN` — этап 6, транзакции и WAL — этап 7.
 
 ## Требования
 
@@ -141,6 +150,48 @@ OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_reopen.sql
 ```
 
+### Скрипт этапа 4: WHERE, ORDER BY, UPDATE, DELETE
+
+```bat
+del data\stage4.mdb
+build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_demo.sql
+```
+
+```
+OK  CREATE TABLE employees  ·  колонок 5  ·  таблица добавлена в каталог  ·  0.002 c
+OK  INSERT employees  ·  строк вставлено 5  ·  0.000 c
++-------+--------+
+| name  | salary |
++-------+--------+
+| Анна  | 120000 |
+| Вера  | 150000 |
+| Дарья | 110000 |
++-------+--------+
+OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+...
+Limit 2 Offset 0
+└─ Sort (salary DESC)
+   └─ Project [name]
+      └─ Filter ((salary > 100000))
+         └─ SeqScan employees
+OK  EXPLAIN  ·  0.000 c
+```
+
+Повторный запуск на том же файле читает изменённые данные:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_reopen.sql
+```
+
+Сессия с планом и статистикой:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage4.mdb < tests\sql\stage4_repl_input.txt
+```
+
+`.explain on` показывает план перед каждым `SELECT`, `.stats` печатает число
+страниц, размер пула, hit rate, время последнего запроса и его план.
+
 ### Одна команда или скрипт
 
 ```bat
@@ -182,6 +233,8 @@ ctest --test-dir build-mingw --output-on-failure
 build-mingw\minidb_tests.exe --filter=value
 build-mingw\minidb_tests.exe --filter=storage
 build-mingw\minidb_tests.exe --filter=database
+build-mingw\minidb_tests.exe --filter=database_stage4
+build-mingw\minidb_tests.exe --filter=expression_evaluator
 build-mingw\minidb_tests.exe --list
 ```
 
@@ -208,10 +261,10 @@ data/             файлы БД (не попадают в git)
 
 - [`PLAN.md`](PLAN.md) — полный план работ, требования, архитектура, этапы 0–10.
 - [`CHANGELOG.md`](CHANGELOG.md) — итоги по этапам простыми словами: что сделано и как проверить.
-- [`docs/storage-format.md`](docs/storage-format.md) — формат страниц, кортежей, каталога и файла БД.
+- [`docs/storage-format.md`](docs/storage-format.md) — формат страниц, кортежей, каталога, free list и файла БД.
+- [`docs/sql-grammar.md`](docs/sql-grammar.md) — грамматика поддерживаемого SQL (DDL, DML, выражения).
 - [`docs/defense.md`](docs/defense.md) — краткое описание проекта и ответное слово для защиты.
 - [`docs/demo.md`](docs/demo.md) — что проверить руками и как показать проект на демо.
-- `docs/` — архитектура и грамматика SQL появятся на этапах 4–10.
 
 ## Коды возврата `minidb`
 

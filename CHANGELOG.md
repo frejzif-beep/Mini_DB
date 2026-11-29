@@ -765,3 +765,179 @@ build-werror\minidb_tests.exe
 (`NULL`, `LIKE`, `IN`, `BETWEEN`), `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`,
 `UPDATE` и `DELETE`, `Binder` для проверки типов, `.stats` и `EXPLAIN`,
 а также освобождение страниц при `DROP TABLE`.
+
+---
+
+## Этап 4 — Полноценный DML-исполнитель (2026-11-29) — готово
+
+### Коротко
+
+MiniDB научилась не только вставлять и читать, но и **выбирать нужные строки,
+сортировать их и менять данные**. Работают `WHERE` со всей SQL-логикой
+(`AND/OR/NOT`, сравнения, `IS NULL`, `LIKE`/`NOT LIKE`, `IN`/`NOT IN`,
+`BETWEEN`/`NOT BETWEEN`), `ORDER BY` по нескольким колонкам, `LIMIT/OFFSET`,
+`DISTINCT`, `UPDATE` и `DELETE` с `WHERE`. Появились `Binder` для проверки
+колонок и типов до выполнения, `EXPLAIN` с упрощённым планом, `.stats`
+с временем и числом страниц, а также переиспользование страниц после
+`DROP TABLE`. Изменения переживают перезапуск.
+
+### Что сделано
+
+1. **Лексер и AST.** Добавлены ключевые слова `UPDATE`, `SET`, `DELETE`,
+   `EXPLAIN`; узлы `InExpr`, `BetweenExpr`, `OrderByItem`, `UpdateStmt`,
+   `DeleteStmt`, `ExplainStmt`; у `SELECT` — поля `order_by`, `limit`, `offset`.
+   `NOT LIKE` разбирается в отдельную операцию `BinaryExpr::Op::NotLike`.
+
+2. **Парсер.** Разбирает `UPDATE ... SET ... [WHERE]`, `DELETE FROM ... [WHERE]`,
+   `EXPLAIN <инструкция>`, хвост `SELECT`: `ORDER BY ... [ASC|DESC], ...`,
+   `LIMIT n`, `OFFSET n`, а также `[NOT] IN (...)`, `[NOT] BETWEEN a AND b`
+   и `NOT LIKE`. Ошибки разбора по-прежнему несут позицию и подсветку `^`.
+
+3. **`ExpressionEvaluator`.** Вычисляет выражение над строкой: литералы,
+   колонки с квалификатором `t.col`, арифметику, сравнения, трёхзначную логику
+   `AND/OR/NOT`, `IS NULL`, `LIKE` (с `%`, `_` и UTF-8), `IN`, `BETWEEN`
+   и функции `LOWER`, `UPPER`, `LENGTH`, `ABS`. NULL распространяется по
+   SQL-правилам: арифметика и сравнения с NULL дают NULL.
+
+4. **`Binder`.** До выполнения проверяет, что колонки существуют, квалификатор
+   таблицы совпадает с текущей таблицей или её алиасом, функция известна и
+   получила верное число аргументов, а арифметика применяется к числам.
+   Возвращает `E-COL-01`, `E-TYPE-01`, `E-INT-02` и т. п. с понятным текстом.
+
+5. **Конвейер `SELECT`.** `SeqScan → Filter → Project → Distinct → Sort →
+   Limit/Offset`. `COUNT(*)`/`COUNT(col)` идут отдельным агрегатным путём и
+   учитывают NULL. `ORDER BY` поддерживает несколько ключей и направление,
+   сравнение использует полный порядок `Value` (NULL < числа < BOOL < строки).
+
+6. **`UPDATE` и `DELETE`.** Обе инструкции сканируют heap, вычисляют `WHERE`
+   (или обрабатывают все строки), проверяют новые значения через ту же схему,
+   что и `INSERT`, и возвращают число изменённых/удалённых строк. Изменения
+   сразу попадают в страницы и сохраняются при закрытии/`flush`.
+
+7. **Освобождение страниц.** В заголовок БД добавлен `free_list_head`
+   (offset 60, кодируется как `page_id + 1`, 0 — список пуст). `DROP TABLE`
+   возвращает страницы таблицы в free list, а `CREATE TABLE` и рост heap'а
+   переиспользуют их, поэтому файл не растёт бесконечно.
+
+8. **`EXPLAIN` и `.stats`.** `EXPLAIN` печатает дерево шагов
+   (`Limit`, `Sort`, `Distinct`, `Project`, `Filter`, `SeqScan`, а также
+   `Update`/`Delete`). `.stats` показывает число страниц, размер пула,
+   попадания в кэш, время последнего запроса, прочитанные страницы и план.
+   `.explain on|off` включает автоматический показ плана перед `SELECT`.
+
+9. **Тесты.** Добавлено 40 тестов: парсер этапа 4 (10), вычислитель выражений
+   (11), `Binder` (5), сквозные сценарии Database (12), плюс обновлены три
+   старых теста под новое поведение. Всего — **214 тестов**, зелёные в Debug
+   и в Release с `-DMINIDB_WERROR=ON`.
+
+10. **Демо.** `tests/sql/stage4_demo.sql` показывает `WHERE`, `ORDER BY`,
+    `LIMIT/OFFSET`, `DISTINCT`, `LIKE`, `IN`, `BETWEEN`, `IS NULL`, `UPDATE`,
+    `DELETE` и `EXPLAIN`. `tests/sql/stage4_reopen.sql` проверяет данные после
+    перезапуска, `tests/sql/stage4_repl_input.txt` — `.explain on`, `.stats`
+    и `.explain off`.
+
+### Новые и изменённые файлы
+
+| Файл | Что делает |
+|------|------------|
+| `include/minidb/exec/expression_evaluator.hpp`, `src/exec/expression_evaluator.cpp` | вычисление выражений над строкой, SQL-логика, LIKE, IN, BETWEEN, функции |
+| `include/minidb/exec/binder.hpp`, `src/exec/binder.cpp` | проверка колонок, квалификаторов, типов и функций |
+| `include/minidb/sql/token.hpp`, `src/sql/token.cpp`, `src/sql/lexer.cpp` | `UPDATE`, `SET`, `DELETE`, `EXPLAIN` (изменены) |
+| `include/minidb/sql/ast.hpp` | `InExpr`, `BetweenExpr`, `OrderByItem`, `UpdateStmt`, `DeleteStmt`, `ExplainStmt`, поля SELECT (изменён) |
+| `include/minidb/sql/parser.hpp`, `src/sql/parser.cpp` | разбор DML, EXPLAIN, ORDER BY, LIMIT/OFFSET, IN, BETWEEN, NOT LIKE (изменены) |
+| `include/minidb/storage/disk_manager.hpp`, `src/storage/disk_manager.cpp` | free list страниц, `free_page`, переиспользование (изменены) |
+| `include/minidb/storage/buffer_pool.hpp`, `src/storage/buffer_pool.cpp` | `delete_page` (изменены) |
+| `include/minidb/storage/table_heap.hpp`, `src/storage/table_heap.cpp` | `page_ids()` для освобождения (изменены) |
+| `include/minidb/exec/database.hpp`, `src/exec/database.cpp` | конвейер SELECT, UPDATE, DELETE, EXPLAIN, stats, free list (изменены) |
+| `include/minidb/exec/query_result.hpp` | `UpdateResult`, `DeleteResult`, `DatabaseStats` (изменён) |
+| `include/minidb/cli/repl.hpp`, `src/cli/repl.cpp` | `.stats`, `.explain on|off`, обработка DML/EXPLAIN (изменены) |
+| `src/exec/constant_evaluator.cpp` | `In`/`Between` не считаются константными (изменён) |
+| `src/exec/ddl_executor.cpp` | новые виды инструкций в `switch` (изменён) |
+| `tests/unit/test_parser_stage4.cpp` | 10 тестов парсера этапа 4 |
+| `tests/unit/test_expression_evaluator.cpp` | 11 тестов вычислителя выражений |
+| `tests/unit/test_binder.cpp` | 5 тестов `Binder` |
+| `tests/unit/test_database_stage4.cpp` | 12 сквозных тестов DML |
+| `tests/unit/test_parser.cpp` | `NOT LIKE` и неизвестная инструкция (изменён) |
+| `tests/unit/test_database.cpp` | тест `WHERE` вместо «не реализовано» (изменён) |
+| `tests/sql/stage4_demo.sql` | демонстрационный SQL этапа 4 |
+| `tests/sql/stage4_reopen.sql` | проверка данных после перезапуска |
+| `tests/sql/stage4_repl_input.txt` | сессия `.explain`/`.stats` |
+| `docs/sql-grammar.md` | грамматика поддерживаемого SQL |
+| `PLAN.md` | этап 4 отмечен выполненным |
+| `CHANGELOG.md` | эта запись |
+| `docs/defense.md`, `docs/demo.md`, `README.md`, `docs/storage-format.md` | обновлены под этап 4 |
+
+### Как проверить
+
+```bat
+scripts\test.bat
+```
+
+Ожидаемо: `Итого: 214 пройдено, 0 провалено`, затем `Все тесты пройдены.`
+
+Демонстрация DML:
+
+```bat
+del data\stage4.mdb
+build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_demo.sql
+build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_reopen.sql
+build-mingw\minidb.exe --no-color data\stage4.mdb < tests\sql\stage4_repl_input.txt
+```
+
+`EXPLAIN` печатает, например:
+
+```
+Limit 2 Offset 0
+└─ Sort (salary DESC)
+   └─ Project [name]
+      └─ Filter ((salary > 100000))
+         └─ SeqScan employees
+```
+
+Строгая сборка:
+
+```bat
+cmake -S . -B build-werror-stage4 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage4 -j
+build-werror-stage4\minidb_tests.exe
+```
+
+Ожидаемо: сборка без предупреждений и `214 пройдено, 0 провалено`.
+
+### Решения и почему так
+
+- **Binder отдельно от вычислителя.** Проверка имён и типов идёт до первого
+  чтения страницы: пользователь получает понятную ошибку, а не падение
+  посреди сканирования. Вычислитель же остаётся простым и быстрым.
+- **Трёхзначная логика явно.** `NULL AND FALSE = FALSE`, `NULL OR TRUE = TRUE`,
+  остальные комбинации с NULL дают NULL — так требует SQL, и это проверено
+  отдельными тестами.
+- **Сортировка в памяти.** Для учебного объёма данных достаточно собрать строки
+  и вызвать `std::stable_sort` с `Value::total_order`. Внешняя сортировка
+  описана в плане как возможное развитие, но не нужна для приёмки.
+- **Free list в заголовке БД, а не отдельный файл.** Список — это просто
+  цепочка `page_id`, записанных в освобождённые страницы; хранить его рядом
+  с `page_count` дешево и не требует новой сущности.
+- **`page_id + 1` в free list.** Ноль означает «конец списка», поэтому
+  реальные идентификаторы сдвинуты на единицу — иначе страница 0 (заголовок)
+  была бы неотличима от пустого указателя.
+- **`UPDATE`/`DELETE` без транзакций.** Атомарность и откат появятся на
+  этапе 7; сейчас изменения применяются построчно и сохраняются при закрытии.
+- **`.explain on|off` в REPL, а не только `EXPLAIN`.** Удобно смотреть план
+  каждого запроса в интерактивной сессии, не переписывая его.
+
+### Ограничения этапа
+
+- Нет индексов: любой `SELECT` — seq scan (этап 5).
+- Нет `GROUP BY`, `HAVING`, `JOIN`, `SUM/AVG/MIN/MAX` (этап 6).
+- Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill`
+  появятся на этапе 7.
+- Внешняя сортировка не реализована: очень большие результаты сортируются
+  в памяти.
+- Подзапросы, `CAST` и `DATE/TIMESTAMP` пока не поддерживаются.
+
+### Что дальше
+
+**Этап 5 — B+Tree-индексы:** `CREATE INDEX`/`DROP INDEX`, поиск и диапазонный
+скан, поддержка индексов при `INSERT/UPDATE/DELETE`, уникальные индексы и
+выбор `IndexScan` вместо `SeqScan` для селективных предикатов.

@@ -1,9 +1,10 @@
-# Ручная проверка и демо (этап 3)
+# Ручная проверка и демо (этап 4)
 
-Этап 3 — это **storage engine и персистентность**. Данные реально лежат в файле
-`*.mdb`: `INSERT` пишет строки в страницы, `SELECT *` и `COUNT(*)` читают их
-обратно, каталог сохраняется в системных страницах. После закрытия и повторного
-запуска таблицы и строки на месте.
+Этап 4 — это **полноценный DML-исполнитель**. MiniDB умеет выбирать нужные
+строки (`WHERE` со всей SQL-логикой), сортировать (`ORDER BY`), брать срез
+(`LIMIT/OFFSET`), убирать дубликаты (`DISTINCT`), а также менять (`UPDATE`)
+и удалять (`DELETE`) данные. План запроса показывает `EXPLAIN`, статистику —
+`.stats`. Все изменения сохраняются в файле `*.mdb`.
 
 Ниже — команды и реальные ожидаемые выводы (Windows 11, GCC 15.2.0, CMake 4.3.1).
 
@@ -34,130 +35,166 @@ MiniDB 0.1.0 (Debug, GCC 15.2.0, C++20)
 
 ---
 
-## 2. Создание, INSERT и SELECT на реальном файле
+## 2. DML на реальном файле: WHERE, ORDER BY, UPDATE, DELETE
 
 ```bat
-del data\stage3.mdb
-build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_demo.sql
+del data\stage4.mdb
+build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_demo.sql
 ```
 
 ```
-OK  CREATE TABLE users  ·  колонок 4  ·  таблица добавлена в каталог  ·  0.003 c
-OK  INSERT users  ·  строк вставлено 3  ·  0.001 c
-OK  INSERT users  ·  строк вставлено 1  ·  0.000 c
-+----+-------+-----+--------+
-| id | name  | age | active |
-+----+-------+-----+--------+
-|  1 | Анна  |  30 | TRUE   |
-|  2 | Борис |  41 | TRUE   |
-|  3 | Вера  |  25 | TRUE   |
-|  4 | Глеб  |  18 | TRUE   |
-+----+-------+-----+--------+
+OK  CREATE TABLE employees  ·  колонок 5  ·  таблица добавлена в каталог  ·  0.002 c
+OK  INSERT employees  ·  строк вставлено 5  ·  0.000 c
++-------+--------+
+| name  | salary |
++-------+--------+
+| Анна  | 120000 |
+| Вера  | 150000 |
+| Дарья | 110000 |
++-------+--------+
+OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+...
+OK  UPDATE employees  ·  строк обновлено 1  ·  0.000 c
+OK  UPDATE employees  ·  строк обновлено 5  ·  0.000 c
+OK  DELETE employees  ·  строк удалено 1  ·  0.000 c
++----+-------+--------+
+| id | name  | salary |
++----+-------+--------+
+|  1 | Анна  | 130000 |
+|  3 | Вера  | 150000 |
+|  4 | Глеб  | NULL   |
+|  5 | Дарья | 110000 |
++----+-------+--------+
 OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-+----+-------+
-| id | name  |
-+----+-------+
-|  1 | Анна  |
-|  2 | Борис |
-|  3 | Вера  |
-|  4 | Глеб  |
-+----+-------+
-OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+Limit 2 Offset 0
+└─ Sort (salary DESC)
+   └─ Project [name]
+      └─ Filter ((salary > 100000))
+         └─ SeqScan employees
+OK  EXPLAIN  ·  0.000 c
 +----------+
 | COUNT(*) |
 +----------+
 |        4 |
 +----------+
-OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ```
 
-**Что сказать:** «`CREATE TABLE` создаёт таблицу в каталоге, `INSERT` пишет
-строки в страницы файла, `SELECT` читает их обратно. `age` и `active` у Глеба
-взялись из `DEFAULT`, потому что в `INSERT` указаны только `id` и `name`.
-Кириллица в таблице выровнена — форматтер считает ширину UTF-8».
+**Что сказать:** «`WHERE` оставил только нужные строки, `ORDER BY ... LIMIT`
+взял три самых высоких зарплаты, `DISTINCT` убрал повторяющиеся города,
+`LIKE` нашёл имена на «а», `IN` и `BETWEEN` отработали диапазоны. `UPDATE`
+поднял зарплату Анне, а второй `UPDATE` без `WHERE` деактивировал всех.
+`DELETE` удалил Бориса с зарплатой ниже 100000. `EXPLAIN` показывает план:
+`Limit → Sort → Project → Filter → SeqScan`».
 
 ---
 
-## 3. Главное: данные переживают перезапуск
+## 3. Главное: изменения переживают перезапуск
 
 Процесс уже завершился. Запускаем **новый** процесс на том же файле:
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_reopen.sql
+build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_reopen.sql
 ```
 
 ```
-+----+-------+-----+--------+
-| id | name  | age | active |
-+----+-------+-----+--------+
-|  1 | Анна  |  30 | TRUE   |
-|  2 | Борис |  41 | TRUE   |
-|  3 | Вера  |  25 | TRUE   |
-|  4 | Глеб  |  18 | TRUE   |
-+----+-------+-----+--------+
++----+-------+--------+
+| id | name  | salary |
++----+-------+--------+
+|  1 | Анна  | 130000 |
+|  3 | Вера  | 150000 |
+|  4 | Глеб  | NULL   |
+|  5 | Дарья | 110000 |
++----+-------+--------+
 OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 +----------+
 | COUNT(*) |
 +----------+
 |        4 |
 +----------+
-OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ```
 
 **Что сказать:** «Это новый процесс. Он прочитал каталог из системных страниц,
-нашёл первую страницу таблицы и прочитал строки из файла. Данные не потерялись».
+нашёл страницы таблицы и увидел уже изменённые и удалённые строки. Данные
+не потерялись».
 
 ---
 
-## 4. Каталог: `.tables` и `.schema`
+## 4. План и статистика в REPL
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage3.mdb < tests\sql\stage3_repl_input.txt
+build-mingw\minidb.exe --no-color data\stage4.mdb < tests\sql\stage4_repl_input.txt
 ```
 
 ```
-Таблицы (1):
-  users  ·  колонок 4  ·  строк 4
-CREATE TABLE users (
-    id      INT          PRIMARY KEY,
-    name    VARCHAR(50)  NOT NULL,
-    age     INT          DEFAULT 18,
-    active  BOOL         DEFAULT TRUE
-);
+Показ плана: включён
+Sort (salary DESC)
+└─ Project [name, salary]
+   └─ Filter ((salary >= 100000))
+      └─ SeqScan employees
++-------+--------+
+| name  | salary |
++-------+--------+
+| Вера  | 150000 |
+| Анна  | 130000 |
+| Дарья | 110000 |
++-------+--------+
+OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.001 c
+БД:               data\stage4.mdb  (3 страниц)
+Буферный пул:     16384 стр., в кэше 2, грязных 0, hit rate 33.3%
+Последний запрос: 0.000 c, страниц 1, строк 3
+План:             SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1
+Sort (city ASC)
+└─ Distinct
+   └─ Project [city]
+      └─ SeqScan employees
++--------+
+| city   |
++--------+
+| Казань |
+| Москва |
+| Омск   |
++--------+
+OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+Показ плана: выключен
 ```
 
-**Что сказать:** «`.tables` показывает число колонок и живых строк,
-`.schema` печатает DDL. Схема тоже загружена из файла, а не введена заново».
+**Что сказать:** «`.explain on` включает показ плана перед каждым `SELECT`.
+`.stats` печатает число страниц, размер пула, hit rate, время последнего
+запроса и его план. `.explain off` выключает автопоказ».
 
 ---
 
-## 5. Интерактивная консоль
+## 5. Каталог: `.tables` и `.schema`
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage3.mdb
+build-mingw\minidb.exe --no-color data\stage4.mdb
 ```
 
 ```
 MiniDB 0.1.0 · storage engine · Debug
-БД: data\stage3.mdb · страниц: 3 · буферный пул: 16384 стр.
+БД: data\stage4.mdb · страниц: 3 · буферный пул: 16384 стр.
 Подсказка: .help — команды, .quit — выход
 
-minidb>
+minidb> .tables
+Таблицы (1):
+  employees  ·  колонок 5  ·  строк 4
+
+minidb> .schema employees
+CREATE TABLE employees (
+    id      INT          PRIMARY KEY,
+    name    VARCHAR(50)  NOT NULL,
+    city    VARCHAR(50),
+    salary  INT,
+    active  BOOL         DEFAULT TRUE
+);
+
+minidb> .quit
 ```
 
-Ввести:
-
-```
-INSERT INTO users (id, name, age) VALUES (5, 'Дина', 33);
-SELECT * FROM users;
-.quit
-```
-
-`INSERT` добавит строку, `SELECT` покажет пять строк. После `.quit` и повторного
-запуска строка Дина останется на месте.
-
-**Что сказать:** «REPL работает с настоящей базой: многострочный ввод,
-история, `.tables`, `.schema`, `INSERT`, `SELECT` и `COUNT`».
+**Что сказать:** «`.tables` показывает число колонок и живых строк,
+`.schema` печатает DDL. Схема загружена из файла, а не введена заново».
 
 ---
 
@@ -184,12 +221,13 @@ build-mingw\minidb_tests.exe
 
 ```
 ...
-Итого: 174 пройдено, 0 провалено (2532 ms)
+Итого: 214 пройдено, 0 провалено (3235 ms)
 ```
 
-**Что сказать:** «174 теста: 134 с этапов 0–2 и 40 новых. Новые проверяют
-страницы, DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер,
-Database и приёмку на 100 000 строк».
+**Что сказать:** «214 тестов: 174 с этапов 0–3 и 40 новых. Новые проверяют
+парсер DML, вычислитель выражений, `Binder` и сквозные сценарии Database:
+`WHERE`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `UPDATE`, `DELETE`, `EXPLAIN`,
+`.stats` и переиспользование страниц».
 
 ---
 
@@ -202,23 +240,32 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 ```
 [ RUN      ] storage_stress.insert_100k_and_reopen
 [       OK ] storage_stress.insert_100k_and_reopen (2372 ms)
-Итого: 1 пройдено, 0 провалено, 173 пропущено (2372 ms)
+Итого: 1 пройдено, 0 провалено, 213 пропущено (2372 ms)
 ```
 
 Тест вставляет 100 000 строк, закрывает файл, открывает его снова и проверяет
 `COUNT(*) = 100000`. В Release-сборке это занимает около 0.23 секунды.
+
+Дополнительно можно показать тесты этапа 4:
+
+```bat
+build-mingw\minidb_tests.exe --filter=database_stage4
+build-mingw\minidb_tests.exe --filter=expression_evaluator
+build-mingw\minidb_tests.exe --filter=binder
+build-mingw\minidb_tests.exe --filter=parser_stage4
+```
 
 ---
 
 ## 8. Строгая Release-сборка
 
 ```bat
-cmake -S . -B build-werror -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
-cmake --build build-werror -j
-build-werror\minidb_tests.exe
+cmake -S . -B build-werror-stage4 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage4 -j
+build-werror-stage4\minidb_tests.exe
 ```
 
-Ожидаемо: сборка без предупреждений и `174 пройдено, 0 провалено`.
+Ожидаемо: сборка без предупреждений и `214 пройдено, 0 провалено`.
 
 **Что сказать:** «Флаг `MINIDB_WERROR=ON` превращает любое предупреждение
 компилятора в ошибку. Release-сборка проходит — код чистый».
@@ -228,15 +275,16 @@ build-werror\minidb_tests.exe
 ## 9. Порядок демонстрации на 3 минуты
 
 1. `--version` — 5 секунд: программа собирается и запускается.
-2. `-f tests\sql\stage3_demo.sql` — 40 секунд: создание, `INSERT` с `DEFAULT`,
-   `SELECT *`, список колонок и `COUNT(*)`.
-3. `-f tests\sql\stage3_reopen.sql` — 20 секунд: **новый процесс** читает те же
-   данные из файла.
-4. `data\stage3.mdb < tests\sql\stage3_repl_input.txt` — 20 секунд: `.tables`,
-   `.schema`, число строк.
+2. `-f tests\sql\stage4_demo.sql` — 50 секунд: `WHERE`, `ORDER BY`, `LIMIT`,
+   `DISTINCT`, `LIKE`, `IN`, `BETWEEN`, `UPDATE`, `DELETE`, `EXPLAIN`.
+3. `-f tests\sql\stage4_reopen.sql` — 20 секунд: **новый процесс** видит
+   изменения и удаления.
+4. `data\stage4.mdb < tests\sql\stage4_repl_input.txt` — 25 секунд:
+   `.explain on`, `.stats`, `.explain off`.
 5. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
-6. `scripts\test.bat` — 30 секунд: 174 теста, все зелёные.
-7. Показать `CHANGELOG.md`, `docs/storage-format.md` — 30 секунд.
+6. `scripts\test.bat` — 30 секунд: 214 тестов, все зелёные.
+7. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/storage-format.md` —
+   30 секунд.
 
 Итого около 2–3 минут без спешки.
 
@@ -244,31 +292,9 @@ build-werror\minidb_tests.exe
 
 ## 10. Чего сейчас нет (чтобы не обещать лишнего)
 
-- Нет `WHERE`, `ORDER BY`, `LIMIT`, `UPDATE`, `DELETE`, `JOIN`, `GROUP BY` —
-  это этапы 4–6. `SELECT` умеет `*`, список колонок, `COUNT` и константы.
+- Нет `JOIN`, `GROUP BY`, `HAVING`, `SUM/AVG/MIN/MAX` — это этап 6.
 - Нет индексов: любой `SELECT` — полное сканирование (этап 5).
 - Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill` —
   этап 7. При штатном закрытии данные сохраняются.
-- `DROP TABLE` убирает таблицу из каталога, но не освобождает её страницы
-  в файле (этап 4).
-- Один процесс: блокировок и конкурентного доступа нет (этап 8).
-
-Если спросят «а если убить процесс во время записи?» — честный ответ:
-«Пока это не гарантируется: WAL и восстановление — этап 7. Штатное закрытие
-данные сохраняет, и это проверено тестом на 100 000 строк».
-
----
-
-## 11. Если что-то не работает
-
-| Симптом | Причина | Что сделать |
-|---------|---------|-------------|
-| `cmake` не найден | CMake не в `PATH` | добавить `C:\Program Files\CMake\bin` в `PATH` |
-| Ошибка генератора в `build/` | IDE создала каталог с другим генератором | собирать в `build-mingw` (так делают скрипты) |
-| `E-IO-03` при `--create` | файл уже существует | удалить файл или запустить без `--create` |
-| `E-IO-04` при открытии | файл повреждён или это не БД MiniDB | удалить файл и создать заново |
-| `E-TABLE-01` на `SELECT` | таблица не создана в этом файле | сначала `CREATE TABLE` |
-| `E-CONST-02` на `INSERT` | не заполнена `NOT NULL` колонка без `DEFAULT` | указать значение или добавить `DEFAULT` |
-| `E-PAGE-01` | строка не помещается в страницу | уменьшить `VARCHAR(n)` |
-| Порядок `OK` и `ОШИБКА` странный | stdout и stderr — разные потоки | перенаправить оба в файл: `> out.txt 2>&1` |
-| Тесты не найдены в `ctest` | тесты отключены при конфигурации | `-DMINIDB_BUILD_TESTS=ON` (по умолчанию включены) |
+- Внешняя сортировка не реализована: большие результаты сортируются в памяти.
+- Подзапросы, `CAST` и `DATE/TIMESTAMP` пока не поддерживаются.
