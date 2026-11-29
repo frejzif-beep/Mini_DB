@@ -142,6 +142,8 @@ Result<Value> evaluate_constant(const sql::Expr& expression) {
 
         case sql::ExprKind::ColumnRef:
         case sql::ExprKind::IsNull:
+        case sql::ExprKind::In:
+        case sql::ExprKind::Between:
         case sql::ExprKind::FunctionCall:
             return not_constant();
     }
