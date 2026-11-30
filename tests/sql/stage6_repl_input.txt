@@ -1,0 +1,4 @@
+EXPLAIN SELECT d.name, COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.id GROUP BY d.name HAVING COUNT(*) > 1;
+SELECT d.name, COUNT(*) AS cnt FROM employees e JOIN departments d ON e.dept_id = d.id GROUP BY d.name ORDER BY cnt DESC;
+.stats
+.quit
