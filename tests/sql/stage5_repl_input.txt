@@ -1,0 +1,5 @@
+.indexes
+EXPLAIN SELECT * FROM orders WHERE id = 3;
+SELECT * FROM orders WHERE id = 3;
+.stats
+.quit
