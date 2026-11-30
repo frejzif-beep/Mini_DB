@@ -346,13 +346,17 @@ Release-сборка с `-Werror` зелёная. Внешняя сортиро�
 ### Этап 6. Агрегация и JOIN
 **Цель:** аналитические запросы.
 
-- [ ] `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, `HAVING`.
-- [ ] `INNER JOIN` через `NestedLoopJoin`, `HashJoin` для равенства; `LEFT JOIN`.
-- [ ] Алиасы таблиц, квалифицированные имена `t.col`.
-- [ ] Оценка числа строк (простая статистика) для выбора порядка join.
+- [x] `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, `HAVING` (агрегаты и в `ORDER BY`).
+- [x] `INNER JOIN` через `NestedLoopJoin`, `HashJoin` для равенства колонок; `LEFT JOIN`.
+- [x] Алиасы таблиц, квалифицированные имена `t.col`, несколько JOIN подряд.
+- [ ] Оценка числа строк (простая статистика) для выбора порядка join — отложено:
+  hash join строится по правой таблице, nested loop выбирается по виду предиката.
 
-**Приёмка:** `SELECT c.name, COUNT(*), SUM(o.amount) FROM c JOIN o ON ... GROUP BY ... HAVING ...`
-даёт корректный результат, совпадающий с эталоном; тесты на `NULL` в join-ключах.
+**Приёмка:** выполнено — `SELECT d.name, COUNT(*), SUM(e.salary) FROM employees e
+JOIN departments d ON ... GROUP BY ... HAVING ... ORDER BY ...` даёт корректный
+результат; `LEFT JOIN` дополняет отсутствующие строки `NULL`; `NULL` в ключах
+join и в агрегатах обрабатывается по SQL-правилам. Добавлено 14 тестов,
+всего 241; Release-сборка с `-Werror` зелёная.
 
 ---
 
@@ -519,7 +523,7 @@ DELETE FROM orders WHERE amount < 20;
 | 3 | Storage engine, персистентность | готово (174 теста) |
 | 4 | DML-исполнитель, EXPLAIN, .stats | готово (214 тестов) |
 | 5 | B+Tree индексы, CREATE/DROP INDEX, IndexScan | готово (227 тестов) |
-| 6 | Агрегация и JOIN | не начат |
+| 6 | Агрегация и JOIN | готово (241 тест) |
 | 7 | Транзакции, WAL, восстановление | не начат |
 | 8 | Блокировки, конкурентность | не начат |
 | 9 | Тесты, бенчмарки, устойчивость | не начат |

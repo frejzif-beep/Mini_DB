@@ -3,7 +3,7 @@
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
 B+Tree-индексы, транзакции с WAL и восстановлением после сбоя, консольный REPL.
 
-**Этап 5 завершён. Следующий этап — 6 (агрегация и JOIN).**
+**Этап 6 завершён. Следующий этап — 7 (транзакции, WAL и восстановление).**
 
 ## Что уже работает
 
@@ -32,16 +32,19 @@ B+Tree-индексы, транзакции с WAL и восстановлени
   `CREATE [UNIQUE] INDEX` / `DROP INDEX`, авто-индексы для `PRIMARY KEY` и
   `UNIQUE`, проверка уникальности, обслуживание индексов при
   `INSERT`/`UPDATE`/`DELETE`, выбор `IndexScan` в планировщике и `.indexes`.
+- **Агрегация и JOIN:** `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, `HAVING`,
+  `INNER JOIN` (hash для равенства, nested loop иначе), `LEFT JOIN`, алиасы
+  таблиц и `t.col`, `ORDER BY` по агрегату.
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
   `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.indexes`,
   `.stats`, `.explain`, `.quit`; режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 227 unit-тестов на `Status`, `Result`, `Value`,
+- Тестовый микро-фреймворк и 241 unit-тест на `Status`, `Result`, `Value`,
   `TypeId`, логирование, лексер, парсер, схему, каталог, DDL, страницы,
   DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
-  вычислитель выражений, B+Tree и Database.
+  вычислитель выражений, B+Tree, агрегаты, JOIN и Database.
 
 DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле.
-Агрегация и `JOIN` — этап 6, транзакции и WAL — этап 7.
+Транзакции и WAL — этап 7.
 
 ## Требования
 
@@ -243,6 +246,51 @@ build-mingw\minidb.exe --no-color data\stage5.mdb < tests\sql\stage5_repl_input.
   idx_orders_amount  ·  orders  ·  amount  ·  UNIQUE
 ```
 
+### Скрипт этапа 6: агрегаты и JOIN
+
+```bat
+del data\stage6.mdb
+build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_demo.sql
+```
+
+```
+Project [e.name, d.name]
+└─ Join departments ON ((e.dept_id = d.id))
+   └─ SeqScan employees
+   └─ SeqScan departments
+OK  EXPLAIN  ·  0.000 c
++--------+--------+
+| e.name | d.name |
++--------+--------+
+| Анна   | IT     |
+| Борис  | IT     |
+| Вера   | Sales  |
+| Глеб   | Sales  |
++--------+--------+
+OK  SELECT  ·  строк: 4  ·  HashJoin  ·  страниц: 2  ·  0.000 c
+...
++----------+-------------+-------------+-------------+-------------+
+| COUNT(*) | SUM(salary) | AVG(salary) | MIN(salary) | MAX(salary) |
++----------+-------------+-------------+-------------+-------------+
+|        5 |         750 |       187.5 |         100 |         300 |
++----------+-------------+-------------+-------------+-------------+
+OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+```
+
+`LEFT JOIN` дополняет отсутствующие строки `NULL`, `GROUP BY`/`HAVING`
+считают агрегаты по группам, а `ORDER BY total DESC` сортирует по алиасу
+агрегата. Проверка после перезапуска:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_reopen.sql
+```
+
+План и статистика в REPL:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage6.mdb < tests\sql\stage6_repl_input.txt
+```
+
 ### Одна команда или скрипт
 
 ```bat
@@ -286,6 +334,7 @@ build-mingw\minidb_tests.exe --filter=storage
 build-mingw\minidb_tests.exe --filter=database
 build-mingw\minidb_tests.exe --filter=database_stage4
 build-mingw\minidb_tests.exe --filter=database_stage5
+build-mingw\minidb_tests.exe --filter=database_stage6
 build-mingw\minidb_tests.exe --filter=bplus_tree
 build-mingw\minidb_tests.exe --filter=expression_evaluator
 build-mingw\minidb_tests.exe --list

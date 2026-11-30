@@ -1,10 +1,10 @@
-# Ручная проверка и демо (этап 5)
+# Ручная проверка и демо (этап 6)
 
-Этап 5 — это **B+Tree-индексы**. MiniDB хранит индекс в обычных страницах файла,
-умеет точечный и диапазонный поиск, автоматически создаёт уникальный индекс для
-`PRIMARY KEY` и `UNIQUE`, поддерживает индексы при `INSERT`/`UPDATE`/`DELETE`
-и выбирает `IndexScan` вместо `SeqScan` для подходящего предиката. Индексы
-видны в `EXPLAIN` и `.indexes` и переживают перезапуск процесса.
+Этап 6 — это **агрегация и JOIN**. MiniDB умеет соединять таблицы через
+`INNER JOIN` (hash для равенства колонок, nested loop для остальных условий)
+и `LEFT JOIN`, считать `COUNT/SUM/AVG/MIN/MAX`, группировать строки через
+`GROUP BY`, фильтровать группы через `HAVING` и сортировать по агрегатам.
+`EXPLAIN` показывает `Join`, `GroupBy` и `Having`.
 
 Ниже — команды и реальные ожидаемые выводы (Windows 11, GCC 15.2.0, CMake 4.3.1).
 
@@ -35,166 +35,127 @@ MiniDB 0.1.0 (Debug, GCC 15.2.0, C++20)
 
 ---
 
-## 2. Индексы на реальном файле: IndexScan и CREATE/DROP INDEX
+## 2. JOIN и агрегаты на реальном файле
 
 ```bat
-del data\stage5.mdb
-build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_demo.sql
+del data\stage6.mdb
+build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_demo.sql
 ```
 
 ```
-OK  CREATE TABLE orders  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
-OK  INSERT orders  ·  строк вставлено 5  ·  0.001 c
-Project [*]
-└─ Filter ((id = 3))
-   └─ IndexScan orders using idx_orders_id
+OK  CREATE TABLE departments  ·  колонок 2  ·  таблица добавлена в каталог  ·  0.003 c
+OK  CREATE TABLE employees  ·  колонок 4  ·  таблица добавлена в каталог  ·  0.003 c
+OK  INSERT departments  ·  строк вставлено 3  ·  0.001 c
+OK  INSERT employees  ·  строк вставлено 5  ·  0.001 c
+Project [e.name, d.name]
+└─ Join departments ON ((e.dept_id = d.id))
+   └─ SeqScan employees
+   └─ SeqScan departments
 OK  EXPLAIN  ·  0.000 c
-+----+----------+--------+
-| id | customer | amount |
-+----+----------+--------+
-|  3 | Вера     |    150 |
-+----+----------+--------+
-OK  SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1  ·  0.000 c
-OK  CREATE INDEX idx_orders_customer  ·  колонка customer  ·  обычный  ·  0.001 c
-Project [id]
-└─ Filter ((customer = 'Анна'))
-   └─ IndexScan orders using idx_orders_customer
-OK  EXPLAIN  ·  0.000 c
-+----+
-| id |
-+----+
-|  1 |
-|  4 |
-+----+
-OK  SELECT  ·  строк: 2  ·  IndexScan orders using idx_orders_customer  ·  страниц: 2  ·  0.000 c
-OK  CREATE INDEX idx_orders_amount  ·  колонка amount  ·  уникальный  ·  0.001 c
-Project [id]
-└─ Filter ((amount > 100))
-   └─ IndexScan orders using idx_orders_amount
-OK  EXPLAIN  ·  0.000 c
-+----+
-| id |
-+----+
-|  1 |
-|  3 |
-|  4 |
-+----+
-OK  SELECT  ·  строк: 3  ·  IndexScan orders using idx_orders_amount  ·  страниц: 3  ·  0.000 c
-OK  DROP INDEX idx_orders_amount  ·  таблица orders  ·  0.001 c
-OK  DROP INDEX idx_orders_customer  ·  таблица orders  ·  0.001 c
-Project [id]
-└─ Filter ((customer = 'Анна'))
-   └─ SeqScan orders
-OK  EXPLAIN  ·  0.000 c
-+----------+
-| COUNT(*) |
-+----------+
-|        5 |
-+----------+
++--------+--------+
+| e.name | d.name |
++--------+--------+
+| Анна   | IT     |
+| Борис  | IT     |
+| Вера   | Sales  |
+| Глеб   | Sales  |
++--------+--------+
+OK  SELECT  ·  строк: 4  ·  HashJoin  ·  страниц: 2  ·  0.000 c
++--------+--------+
+| d.name | e.name |
++--------+--------+
+| IT     | Анна   |
+| IT     | Борис  |
+| Sales  | Вера   |
+| Sales  | Глеб   |
+| HR     | NULL   |
++--------+--------+
+OK  SELECT  ·  строк: 5  ·  HashJoin  ·  страниц: 2  ·  0.000 c
++----------+-------------+-------------+-------------+-------------+
+| COUNT(*) | SUM(salary) | AVG(salary) | MIN(salary) | MAX(salary) |
++----------+-------------+-------------+-------------+-------------+
+|        5 |         750 |       187.5 |         100 |         300 |
++----------+-------------+-------------+-------------+-------------+
 OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
++--------+-----+-------+
+| d.name | cnt | total |
++--------+-----+-------+
+| IT     |   2 |   300 |
+| Sales  |   2 |   150 |
++--------+-----+-------+
+OK  SELECT  ·  строк: 2  ·  HashJoin  ·  страниц: 2  ·  0.000 c
 ```
 
-**Что сказать:** «`PRIMARY KEY` сразу создал уникальный индекс `idx_orders_id`.
-`EXPLAIN` показывает `IndexScan` для точечного условия `id = 3`. Затем мы
-создали обычный индекс по `customer` и уникальный по `amount`: поиск
-`customer = 'Анна'` и диапазон `amount > 100` тоже идут через индекс. После
-`DROP INDEX` планировщик честно возвращается к `SeqScan`».
+**Что сказать:** «`INNER JOIN` соединил сотрудников с отделами, `LEFT JOIN`
+добавил отдел HR без сотрудников с `NULL`. `SUM/AVG/MIN/MAX` пропустили `NULL`
+в зарплате Глеба. `GROUP BY` с `HAVING` оставил отделы, где хотя бы два
+сотрудника, а `ORDER BY total DESC` отсортировал по алиасу агрегата».
 
 ---
 
-## 3. Главное: индекс переживает перезапуск
+## 3. Главное: данные и запросы переживают перезапуск
 
 Процесс уже завершился. Запускаем **новый** процесс на том же файле:
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_reopen.sql
+build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_reopen.sql
 ```
 
 ```
-Project [*]
-└─ Filter ((id = 3))
-   └─ IndexScan orders using idx_orders_id
-OK  EXPLAIN  ·  0.000 c
-+----+----------+--------+
-| id | customer | amount |
-+----+----------+--------+
-|  3 | Вера     |    150 |
-+----+----------+--------+
-OK  SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1  ·  0.000 c
-+----------+
-| COUNT(*) |
-+----------+
-|        5 |
-+----------+
-OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
++----------+-------------+-------------+
+| COUNT(*) | SUM(salary) | AVG(salary) |
++----------+-------------+-------------+
+|        5 |         750 |       187.5 |
++----------+-------------+-------------+
+OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.001 c
++--------+----------+
+| d.name | COUNT(*) |
++--------+----------+
+| IT     |        2 |
+| Sales  |        2 |
++--------+----------+
+OK  SELECT  ·  строк: 2  ·  HashJoin  ·  страниц: 2  ·  0.000 c
 ```
 
-**Что сказать:** «Это новый процесс. Он прочитал каталог версии 2, нашёл
-`root_page_id` индекса `PRIMARY KEY` и снова использует `IndexScan`.
-Корень индекса и его страницы сохранены в файле».
+**Что сказать:** «Это новый процесс. Он прочитал каталог и страницы с диска,
+снова выполнил JOIN и агрегаты — данные не потерялись».
 
 ---
 
-## 4. Список индексов и статистика в REPL
+## 4. План и статистика в REPL
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage5.mdb < tests\sql\stage5_repl_input.txt
+build-mingw\minidb.exe --no-color data\stage6.mdb < tests\sql\stage6_repl_input.txt
 ```
 
 ```
-Индексы (3):
-  idx_orders_id  ·  orders  ·  id  ·  UNIQUE
-  idx_orders_customer  ·  orders  ·  customer
-  idx_orders_amount  ·  orders  ·  amount  ·  UNIQUE
-Project [*]
-└─ Filter ((id = 3))
-   └─ IndexScan orders using idx_orders_id
+GroupBy [d.name]
+└─ Having ((COUNT(*) > 1))
+   └─ Project [d.name, COUNT(*)]
+      └─ Join departments ON ((e.dept_id = d.id))
+         └─ SeqScan employees
+         └─ SeqScan departments
 OK  EXPLAIN  ·  0.000 c
-+----+----------+--------+
-| id | customer | amount |
-+----+----------+--------+
-|  3 | Вера     |    150 |
-+----+----------+--------+
-OK  SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1  ·  0.000 c
-БД:               data\stage5.mdb  (6 страниц)
++--------+-----+
+| d.name | cnt |
++--------+-----+
+| IT     |   2 |
+| Sales  |   2 |
++--------+-----+
+OK  SELECT  ·  строк: 2  ·  HashJoin  ·  страниц: 2  ·  0.000 c
+БД:               data\stage6.mdb  (6 страниц)
 Буферный пул:     16384 стр., в кэше 3, грязных 0, hit rate 40.0%
-Последний запрос: 0.000 c, страниц 1, строк 1
-План:             SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1
+Последний запрос: 0.000 c, страниц 2, строк 2
+План:             SELECT  ·  строк: 2  ·  HashJoin  ·  страниц: 2
 ```
 
-**Что сказать:** «`.indexes` печатает имя, таблицу, колонку и признак `UNIQUE`.
-`.stats` показывает, что точечный запрос прочитал одну страницу, а план
-подтверждает `IndexScan`».
+**Что сказать:** «`EXPLAIN` показывает порядок шагов: `GroupBy → Having →
+Project → Join → SeqScan`. `.stats` подтверждает, что JOIN прочитал две
+страницы».
 
 ---
 
-## 5. Уникальность: ожидаемая ошибка
-
-```bat
-del data\stage5_unique.mdb
-build-mingw\minidb.exe --no-color data\stage5_unique.mdb -f tests\sql\stage5_unique.sql
-```
-
-```
-OK  CREATE TABLE codes  ·  колонок 2  ·  таблица добавлена в каталог  ·  0.002 c
-OK  INSERT codes  ·  строк вставлено 3  ·  0.000 c
-OK  CREATE INDEX idx_codes_code  ·  колонка code  ·  уникальный  ·  0.002 c
-+----+------+
-| id | code |
-+----+------+
-|  2 |  200 |
-+----+------+
-OK  SELECT  ·  строк: 1  ·  IndexScan codes using idx_codes_code  ·  страниц: 1  ·  0.000 c
-ОШИБКА E-CONST-03: нарушение уникальности индекса "idx_codes_code": значение 200 уже существует
-```
-
-**Что сказать:** «Последняя вставка специально повторяет значение 200.
-Уникальный индекс её отклоняет с понятной ошибкой `E-CONST-03`, строка в
-таблицу не попадает».
-
----
-
-## 6. Все тесты
+## 5. Все тесты
 
 ```bat
 scripts\test.bat
@@ -217,18 +178,16 @@ build-mingw\minidb_tests.exe
 
 ```
 ...
-Итого: 227 пройдено, 0 провалено (3511 ms)
+Итого: 241 пройдено, 0 провалено (3573 ms)
 ```
 
-**Что сказать:** «227 тестов: 214 с этапов 0–4 и 13 новых. Новые проверяют
-B+Tree (вставка, поиск, диапазон, удаление, 10 000 ключей, строковые ключи)
-и сквозные сценарии индексов: авто-индекс `PRIMARY KEY`, уникальность,
-`CREATE/DROP INDEX`, обслуживание при `UPDATE`/`DELETE`, диапазонный
-`IndexScan` и перезапуск».
+**Что сказать:** «241 тест: 227 с этапов 0–5 и 14 новых. Новые проверяют
+парсер JOIN/GROUP BY/HAVING, hash и nested loop join, LEFT JOIN с `NULL`,
+глобальные агрегаты и `NULL`, группировку, ошибки и `EXPLAIN`».
 
 ---
 
-## 7. Приёмка этапа: 100 000 строк и перезапуск
+## 6. Приёмка этапа: 100 000 строк и перезапуск
 
 ```bat
 build-mingw\minidb_tests.exe --filter=storage_stress
@@ -237,65 +196,58 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 ```
 [ RUN      ] storage_stress.insert_100k_and_reopen
 [       OK ] storage_stress.insert_100k_and_reopen (2632 ms)
-Итого: 1 пройдено, 0 провалено, 226 пропущено (2632 ms)
+Итого: 1 пройдено, 0 провалено, 240 пропущено (2632 ms)
 ```
 
 Тест вставляет 100 000 строк, закрывает файл, открывает его снова и проверяет
-`COUNT(*) = 100000`. В Release-сборке это занимает около 2.6 секунды (в Debug
-дольше из-за обслуживания индекса `PRIMARY KEY`).
+`COUNT(*) = 100000`. В Release-сборке это занимает около 2.6 секунды.
 
-Дополнительно можно показать тесты этапа 5:
+Дополнительно можно показать тесты этапа 6:
 
 ```bat
-build-mingw\minidb_tests.exe --filter=bplus_tree
-build-mingw\minidb_tests.exe --filter=database_stage5
+build-mingw\minidb_tests.exe --filter=database_stage6
+build-mingw\minidb_tests.exe --filter=parser_stage6
 ```
 
 ---
 
-## 8. Строгая Release-сборка
+## 7. Строгая Release-сборка
 
 ```bat
-cmake -S . -B build-werror-stage5 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
-cmake --build build-werror-stage5 -j
-build-werror-stage5\minidb_tests.exe
+cmake -S . -B build-werror-stage6 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage6 -j
+build-werror-stage6\minidb_tests.exe
 ```
 
-Ожидаемо: сборка без предупреждений и `227 пройдено, 0 провалено`.
+Ожидаемо: сборка без предупреждений и `241 пройдено, 0 провалено`.
 
 **Что сказать:** «Флаг `MINIDB_WERROR=ON` превращает любое предупреждение
 компилятора в ошибку. Release-сборка проходит — код чистый».
 
 ---
 
-## 9. Порядок демонстрации на 3 минуты
+## 8. Порядок демонстрации на 3 минуты
 
 1. `--version` — 5 секунд: программа собирается и запускается.
-2. `-f tests\sql\stage5_demo.sql` — 50 секунд: авто-индекс `PRIMARY KEY`,
-   `CREATE INDEX`, `CREATE UNIQUE INDEX`, `IndexScan`, `DROP INDEX`, `SeqScan`.
-3. `-f tests\sql\stage5_reopen.sql` — 20 секунд: **новый процесс** использует
-   сохранённый индекс.
-4. `data\stage5.mdb < tests\sql\stage5_repl_input.txt` — 25 секунд:
-   `.indexes`, `EXPLAIN`, `.stats`.
-5. `-f tests\sql\stage5_unique.sql` — 15 секунд: ожидаемое нарушение
-   уникальности `E-CONST-03`.
-6. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
-7. `scripts\test.bat` — 30 секунд: 227 тестов, все зелёные.
-8. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/storage-format.md` —
+2. `-f tests\sql\stage6_demo.sql` — 50 секунд: JOIN, LEFT JOIN, агрегаты,
+   `GROUP BY`/`HAVING`, `EXPLAIN`.
+3. `-f tests\sql\stage6_reopen.sql` — 20 секунд: **новый процесс** снова
+   считает JOIN и агрегаты.
+4. `data\stage6.mdb < tests\sql\stage6_repl_input.txt` — 25 секунд:
+   `EXPLAIN` и `.stats`.
+5. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
+6. `scripts\test.bat` — 30 секунд: 241 тест, все зелёные.
+7. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/storage-format.md` —
    30 секунд.
 
 Итого около 2–3 минут без спешки.
 
 ---
 
-## 10. Чего сейчас нет (чтобы не обещать лишнего)
+## 9. Чего сейчас нет (чтобы не обещать лишнего)
 
-- Нет `JOIN`, `GROUP BY`, `HAVING`, `SUM/AVG/MIN/MAX` — это этап 6.
-- Планировщик использует индекс только для простого предиката
-  `колонка <оп> литерал` (включая `AND`); `OR`, `IN`, `BETWEEN` и `LIKE`
-  пока идут через `SeqScan`.
+- Нет `RIGHT JOIN`/`FULL JOIN`, `UNION` и `COUNT(DISTINCT ...)`.
+- Нет cost-based оптимизатора и выбора порядка join по статистике.
 - Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill` —
   этап 7. При штатном закрытии данные и индексы сохраняются.
-- Rebalance B+Tree при удалении упрощён: пустые листья удаляются, корень
-  схлопывается; полноценное слияние узлов оставлено как развитие.
 - Подзапросы, `CAST` и `DATE/TIMESTAMP` пока не поддерживаются.

@@ -1,6 +1,6 @@
 # MiniDB — грамматика поддерживаемого SQL
 
-Документ описывает подмножество SQL, которое MiniDB понимает на этапе 5.
+Документ описывает подмножество SQL, которое MiniDB понимает на этапе 6.
 Запись в форме Бэкуса—Наура упрощена: `*` — ноль или более, `?` — необязательно,
 `|` — альтернатива, `[...]` — группировка.
 
@@ -58,16 +58,29 @@ insert         := INSERT INTO name [ '(' name (',' name)* ')' ]
 row            := '(' expression (',' expression)* ')' ;
 
 select         := SELECT [DISTINCT] select_item (',' select_item)*
-                  [ FROM name [ [AS] alias ] ]
+                  [ FROM table_ref join_clause* ]
                   [ WHERE expression ]
+                  [ GROUP BY expression (',' expression)* ]
+                  [ HAVING expression ]
                   [ ORDER BY order_item (',' order_item)* ]
                   [ LIMIT integer ]
                   [ OFFSET integer ] ;
+
+table_ref      := name [ [AS] alias ] ;
+
+join_clause    := [INNER] JOIN table_ref ON expression
+                | LEFT [OUTER] JOIN table_ref ON expression ;
 
 select_item    := '*'
                 | expression [ [AS] alias ] ;
 
 order_item     := expression [ ASC | DESC ] ;
+
+aggregate      := COUNT '(' ( '*' | expression ) ')'
+                | SUM '(' expression ')'
+                | AVG '(' expression ')'
+                | MIN '(' expression ')'
+                | MAX '(' expression ')' ;
 
 update         := UPDATE name SET assignment (',' assignment)* [ WHERE expression ] ;
 
@@ -92,6 +105,14 @@ explain        := EXPLAIN statement ;
 - `IndexScan` выбирается для предиката `колонка <оп> литерал` (`=`, `<`, `<=`,
   `>`, `>=`, в том числе с литералом слева и внутри `AND`). `OR`, `IN`,
   `BETWEEN` и `LIKE` пока идут через `SeqScan`.
+- `JOIN` соединяет таблицы по условию `ON`; `INNER` — только пары, `LEFT` —
+  все строки левой таблицы, отсутствующие колонки правой заполняются `NULL`.
+  Можно указать несколько `JOIN` подряд.
+- `GROUP BY` группирует строки по значениям выражений; агрегаты считаются
+  внутри группы. Без `GROUP BY` все строки образуют одну группу.
+- `HAVING` фильтрует группы после агрегатов и может ссылаться на агрегаты.
+  Неагрегированные колонки в `SELECT`/`HAVING` должны входить в `GROUP BY`.
+- `ORDER BY` может сортировать по агрегату или его алиасу.
 
 ---
 
@@ -246,16 +267,32 @@ CREATE INDEX idx_employees_city ON employees (city);
 CREATE UNIQUE INDEX idx_employees_name ON employees (name);
 DROP INDEX idx_employees_city;
 
+-- JOIN и агрегаты
+SELECT d.name, COUNT(*), SUM(e.salary)
+FROM employees e JOIN departments d ON e.dept_id = d.id
+GROUP BY d.name
+HAVING COUNT(*) >= 2
+ORDER BY SUM(e.salary) DESC;
+
+SELECT d.name, e.name
+FROM departments d LEFT JOIN employees e ON d.id = e.dept_id;
+
+SELECT COUNT(*), SUM(salary), AVG(salary), MIN(salary), MAX(salary)
+FROM employees;
+
 -- EXPLAIN покажет IndexScan, если индекс подходит
 EXPLAIN SELECT name FROM employees WHERE id = 1;
 EXPLAIN SELECT name FROM employees WHERE salary > 100000 ORDER BY salary DESC;
+EXPLAIN SELECT d.name, COUNT(*) FROM employees e JOIN departments d
+    ON e.dept_id = d.id GROUP BY d.name;
 ```
 
 ---
 
 ## 7. Что пока не поддерживается
 
-- `JOIN`, `GROUP BY`, `HAVING`, `SUM/AVG/MIN/MAX` — этап 6.
+- `RIGHT JOIN` и `FULL JOIN`, `UNION`.
+- `COUNT(DISTINCT ...)`.
 - `BEGIN`/`COMMIT`/`ROLLBACK` — этап 7.
 - Подзапросы (`IN (SELECT ...)`, скалярные), `CAST`, `DATE`/`TIMESTAMP`.
 - `ALTER TABLE`, `VIEW`, `TRIGGER`, хранимые процедуры.

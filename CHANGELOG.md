@@ -1104,3 +1104,147 @@ build-werror-stage5\minidb_tests.exe
 
 **Этап 6 — агрегация и JOIN:** `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, `HAVING`,
 `INNER JOIN` (nested loop и hash), `LEFT JOIN` и алиасы таблиц.
+
+---
+
+## Этап 6 — Агрегация и JOIN (2026-11-30) — готово
+
+### Коротко
+
+MiniDB научилась **аналитическим запросам**: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
+`GROUP BY`, `HAVING`, а также `INNER JOIN` и `LEFT JOIN` по нескольким таблицам.
+Для равенства колонок используется **hash join**, для остальных условий —
+**nested loop**. Квалифицированные имена `t.col` и алиасы таблиц работают во всех
+частях запроса, `EXPLAIN` показывает `Join`, `GroupBy` и `Having`. `NULL` в
+join-ключах не соединяет строки, а в агрегатах не учитывается.
+
+### Что сделано
+
+1. **AST и парсер.** Добавлены `JoinClause` (таблица, алиас, `LEFT`, `ON`),
+   поля `SelectStmt::joins`, `group_by`, `having`. Парсер разбирает цепочку
+   `[INNER|LEFT [OUTER]] JOIN ... ON ...`, `GROUP BY ...` и `HAVING ...`
+   в правильном порядке между `WHERE` и `ORDER BY`.
+
+2. **Контекст нескольких таблиц.** `RowContext` получил список `RowSource`
+   (схема, имя, алиас, смещение). Общий `resolve_column` ищет колонку по
+   квалификатору, а без него — по всем источникам; неоднозначное имя даёт
+   понятную ошибку. `Binder` использует тот же резолвер и знает типы агрегатов.
+
+3. **JOIN.** Строки таблиц объединяются в общую строку. Если `ON` — равенство
+   двух колонок из разных сторон, строится hash-таблица по правой стороне;
+   иначе выполняется nested loop с вычислением `ON` для каждой пары.
+   `LEFT JOIN` добавляет строку с `NULL` в колонках правой таблицы, если пары
+   не нашлось. Поддерживается несколько JOIN подряд.
+
+4. **Агрегаты.** `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`
+   вычисляются по группе строк. `NULL` пропускается (кроме `COUNT(*)`),
+   `SUM`/`AVG` работают с числами, `MIN`/`MAX` — с любым сравнимым типом.
+   Пустой результат даёт `COUNT = 0`, остальные агрегаты — `NULL`.
+
+5. **GROUP BY и HAVING.** Группировка идёт по значениям выражений `GROUP BY`;
+   без `GROUP BY` все строки образуют одну группу. `HAVING` вычисляется после
+   агрегатов и может ссылаться на них. Неагрегированные колонки в `SELECT`/
+   `HAVING` обязаны входить в `GROUP BY` — иначе понятная ошибка.
+
+6. **Порядок и срез.** `ORDER BY` поддерживает агрегаты и алиасы вида
+   `ORDER BY total DESC`; `DISTINCT`, `LIMIT` и `OFFSET` работают и для
+   сгруппированного результата.
+
+7. **EXPLAIN.** План печатает `GroupBy [...]`, `Having (...)`, `Aggregate [...]`,
+   `Join <table> ON (...)`, `LeftJoin ...` и сканы таблиц.
+
+8. **Тесты.** Добавлено 14 тестов: 6 парсера (INNER/LEFT/несколько JOIN,
+   GROUP BY/HAVING, ошибки) и 8 сквозных (hash и nested loop join, LEFT JOIN,
+   глобальные агрегаты и `NULL`, GROUP BY/HAVING/ORDER BY, группировка без
+   агрегатов, ошибки, EXPLAIN). Всего — **241 тест**, зелёные в Debug и в
+   Release с `-DMINIDB_WERROR=ON`.
+
+9. **Демо.** `tests/sql/stage6_demo.sql` показывает JOIN, LEFT JOIN, агрегаты,
+   `GROUP BY`/`HAVING` и `EXPLAIN`; `stage6_reopen.sql` проверяет данные после
+   перезапуска; `stage6_repl_input.txt` — план и `.stats`.
+
+### Новые и изменённые файлы
+
+| Файл | Что делает |
+|------|------------|
+| `include/minidb/sql/ast.hpp` | `JoinClause`, `joins`, `group_by`, `having` (изменён) |
+| `src/sql/parser.cpp` | разбор JOIN, GROUP BY, HAVING (изменён) |
+| `include/minidb/exec/expression_evaluator.hpp`, `src/exec/expression_evaluator.cpp` | `RowSource`, `resolve_column`, значения агрегатов (изменены) |
+| `src/exec/binder.cpp` | резолвер колонок и типы агрегатов (изменён) |
+| `include/minidb/exec/database.hpp`, `src/exec/database.cpp` | JOIN, агрегаты, GROUP BY/HAVING, EXPLAIN (изменены) |
+| `tests/unit/test_parser_stage6.cpp` | 6 тестов парсера |
+| `tests/unit/test_database_stage6.cpp` | 8 сквозных тестов |
+| `tests/sql/stage6_demo.sql` | демонстрация этапа 6 |
+| `tests/sql/stage6_reopen.sql` | проверка после перезапуска |
+| `tests/sql/stage6_repl_input.txt` | сессия `EXPLAIN`/`.stats` |
+| `PLAN.md`, `CHANGELOG.md`, `README.md`, `docs/*` | документация этапа 6 |
+
+### Как проверить
+
+```bat
+scripts\test.bat
+```
+
+Ожидаемо: `Итого: 241 пройдено, 0 провалено`, затем `Все тесты пройдены.`
+
+Демонстрация:
+
+```bat
+del data\stage6.mdb
+build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_demo.sql
+build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_reopen.sql
+build-mingw\minidb.exe --no-color data\stage6.mdb < tests\sql\stage6_repl_input.txt
+```
+
+`EXPLAIN` печатает, например:
+
+```
+GroupBy [d.name]
+└─ Having ((COUNT(*) > 1))
+   └─ Project [d.name, COUNT(*)]
+      └─ Join departments ON ((e.dept_id = d.id))
+         └─ SeqScan employees
+         └─ SeqScan departments
+```
+
+Строгая сборка:
+
+```bat
+cmake -S . -B build-werror-stage6 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage6 -j
+build-werror-stage6\minidb_tests.exe
+```
+
+Ожидаемо: сборка без предупреждений и `241 пройдено, 0 провалено`.
+
+### Решения и почему так
+
+- **Hash join только для равенства колонок.** Это самый частый случай
+  (`ON a.id = b.id`), и он даёт линейное время. Остальные условия честно идут
+  через nested loop — проще и предсказуемее.
+- **Общая строка и смещения источников.** JOIN не копирует схемы: источники
+  знают своё смещение в объединённой строке, поэтому `t.col` и `SELECT *`
+  работают без специальных случаев.
+- **Агрегаты вычисляются по группе, затем подставляются в выражение.**
+  `SUM(x) + 1` и `ORDER BY SUM(x)` обрабатываются одинаково: для каждой группы
+  строится карта «узел агрегата → значение», а обычный вычислитель берёт
+  готовое значение по указателю.
+- **Проверка GROUP BY до выполнения.** Неагрегированная колонка вне `GROUP BY`
+  сразу даёт ошибку, а не случайное значение первой строки.
+- **`LEFT JOIN` не меняет порядок.** Строки левой таблицы сохраняются, при
+  отсутствии пары правая часть заполняется `NULL`.
+- **Оценка стоимости join отложена.** Для учебного объёма данных выбор
+  hash/nested loop по виду предиката достаточен; cost-based оптимизатор —
+  возможное развитие после сдачи.
+
+### Ограничения этапа
+
+- Нет `RIGHT JOIN`/`FULL JOIN`, подзапросов и `UNION`.
+- `COUNT(DISTINCT ...)` не поддерживается (нужен отдельный учёт уникальных).
+- Нет cost-based оптимизатора и выбора порядка join по статистике.
+- Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` — этап 7.
+
+### Что дальше
+
+**Этап 7 — транзакции, WAL и восстановление:** `BEGIN/COMMIT/ROLLBACK`,
+журнал упреждающей записи, `CHECKPOINT`, redo/undo при открытии БД.
