@@ -199,6 +199,380 @@ Result<bool> matches_where(const sql::Expr* where, const Row& row, const RowCont
     return truth.value().has_value() && *truth.value();
 }
 
+/// Источник FROM/JOIN: таблица, heap, алиас и смещение в объединённой строке.
+struct SourceInfo {
+    const TableInfo* table = nullptr;
+    TableHeap* heap = nullptr;
+    std::string alias;
+    std::size_t offset = 0;
+    std::size_t width = 0;
+};
+
+/// Загрузить все живые строки таблицы.
+Result<std::vector<Row>> load_rows(const TableInfo& table, TableHeap& heap,
+                                   std::uint32_t& pages_read) {
+    auto scan = heap.scan();
+    if (!scan.ok()) {
+        return scan.status();
+    }
+    std::vector<Row> rows;
+    rows.reserve(scan.value().tuples.size());
+    for (const StoredTuple& stored : scan.value().tuples) {
+        auto decoded = decode_row(table.schema, stored.data);
+        if (!decoded.ok()) {
+            return decoded.status();
+        }
+        rows.push_back(std::move(decoded).value());
+    }
+    pages_read += scan.value().pages_read;
+    return rows;
+}
+
+/// Имя агрегатной функции.
+bool is_aggregate_call(std::string_view name) noexcept {
+    return iequals(name, "COUNT") || iequals(name, "SUM") || iequals(name, "AVG") ||
+           iequals(name, "MIN") || iequals(name, "MAX");
+}
+
+/// Собрать указатели на все агрегатные вызовы выражения.
+Status collect_aggregate_calls(const sql::Expr* expression,
+                               std::vector<const sql::FunctionCallExpr*>& calls,
+                               bool inside_aggregate = false) {
+    if (expression == nullptr) {
+        return Status::success();
+    }
+    switch (expression->kind()) {
+        case sql::ExprKind::Literal:
+        case sql::ExprKind::ColumnRef:
+            return Status::success();
+        case sql::ExprKind::Unary:
+            return collect_aggregate_calls(
+                static_cast<const sql::UnaryExpr&>(*expression).operand.get(), calls,
+                inside_aggregate);
+        case sql::ExprKind::Binary: {
+            const auto& binary = static_cast<const sql::BinaryExpr&>(*expression);
+            Status left = collect_aggregate_calls(binary.left.get(), calls, inside_aggregate);
+            if (!left.ok()) {
+                return left;
+            }
+            return collect_aggregate_calls(binary.right.get(), calls, inside_aggregate);
+        }
+        case sql::ExprKind::IsNull:
+            return collect_aggregate_calls(
+                static_cast<const sql::IsNullExpr&>(*expression).operand.get(), calls,
+                inside_aggregate);
+        case sql::ExprKind::In: {
+            const auto& in = static_cast<const sql::InExpr&>(*expression);
+            Status operand = collect_aggregate_calls(in.operand.get(), calls, inside_aggregate);
+            if (!operand.ok()) {
+                return operand;
+            }
+            for (const sql::ExprPtr& value : in.values) {
+                Status item = collect_aggregate_calls(value.get(), calls, inside_aggregate);
+                if (!item.ok()) {
+                    return item;
+                }
+            }
+            return Status::success();
+        }
+        case sql::ExprKind::Between: {
+            const auto& between = static_cast<const sql::BetweenExpr&>(*expression);
+            Status operand =
+                collect_aggregate_calls(between.operand.get(), calls, inside_aggregate);
+            if (!operand.ok()) {
+                return operand;
+            }
+            Status low = collect_aggregate_calls(between.low.get(), calls, inside_aggregate);
+            if (!low.ok()) {
+                return low;
+            }
+            return collect_aggregate_calls(between.high.get(), calls, inside_aggregate);
+        }
+        case sql::ExprKind::FunctionCall: {
+            const auto& call = static_cast<const sql::FunctionCallExpr&>(*expression);
+            const bool aggregate = is_aggregate_call(call.name);
+            if (aggregate) {
+                if (inside_aggregate) {
+                    return Status::error(StatusCode::InvalidArgument,
+                                         "вложенные агрегатные функции не поддерживаются");
+                }
+                if (std::find(calls.begin(), calls.end(), &call) == calls.end()) {
+                    calls.push_back(&call);
+                }
+            }
+            for (const sql::ExprPtr& argument : call.args) {
+                Status status = collect_aggregate_calls(argument.get(), calls,
+                                                        inside_aggregate || aggregate);
+                if (!status.ok()) {
+                    return status;
+                }
+            }
+            return Status::success();
+        }
+    }
+    return Status::success();
+}
+
+/// Есть ли в выражении агрегатная функция.
+bool contains_aggregate(const sql::Expr* expression) {
+    std::vector<const sql::FunctionCallExpr*> calls;
+    return !collect_aggregate_calls(expression, calls).ok() || !calls.empty();
+}
+
+/// Ключ ссылки на колонку для проверки GROUP BY.
+std::string column_reference_key(const sql::ColumnRefExpr& reference) {
+    if (reference.table.empty()) {
+        return to_lower_ascii(reference.name);
+    }
+    return to_lower_ascii(reference.table) + "." + to_lower_ascii(reference.name);
+}
+
+/// Собрать колонки, входящие в выражения GROUP BY.
+void collect_column_keys(const sql::Expr* expression, std::unordered_set<std::string>& keys) {
+    if (expression == nullptr) {
+        return;
+    }
+    switch (expression->kind()) {
+        case sql::ExprKind::Literal:
+            return;
+        case sql::ExprKind::ColumnRef: {
+            const auto& reference = static_cast<const sql::ColumnRefExpr&>(*expression);
+            keys.insert(to_lower_ascii(reference.name));
+            keys.insert(column_reference_key(reference));
+            return;
+        }
+        case sql::ExprKind::Unary:
+            collect_column_keys(static_cast<const sql::UnaryExpr&>(*expression).operand.get(),
+                                keys);
+            return;
+        case sql::ExprKind::Binary: {
+            const auto& binary = static_cast<const sql::BinaryExpr&>(*expression);
+            collect_column_keys(binary.left.get(), keys);
+            collect_column_keys(binary.right.get(), keys);
+            return;
+        }
+        case sql::ExprKind::IsNull:
+            collect_column_keys(static_cast<const sql::IsNullExpr&>(*expression).operand.get(),
+                                keys);
+            return;
+        case sql::ExprKind::In: {
+            const auto& in = static_cast<const sql::InExpr&>(*expression);
+            collect_column_keys(in.operand.get(), keys);
+            for (const sql::ExprPtr& value : in.values) {
+                collect_column_keys(value.get(), keys);
+            }
+            return;
+        }
+        case sql::ExprKind::Between: {
+            const auto& between = static_cast<const sql::BetweenExpr&>(*expression);
+            collect_column_keys(between.operand.get(), keys);
+            collect_column_keys(between.low.get(), keys);
+            collect_column_keys(between.high.get(), keys);
+            return;
+        }
+        case sql::ExprKind::FunctionCall: {
+            const auto& call = static_cast<const sql::FunctionCallExpr&>(*expression);
+            for (const sql::ExprPtr& argument : call.args) {
+                collect_column_keys(argument.get(), keys);
+            }
+            return;
+        }
+    }
+}
+
+/// Проверить, что неагрегированные колонки входят в GROUP BY.
+Status validate_group_expression(const sql::Expr* expression,
+                                 const std::unordered_set<std::string>& group_keys,
+                                 bool inside_aggregate = false) {
+    if (expression == nullptr) {
+        return Status::success();
+    }
+    switch (expression->kind()) {
+        case sql::ExprKind::Literal:
+            return Status::success();
+        case sql::ExprKind::ColumnRef: {
+            if (inside_aggregate) {
+                return Status::success();
+            }
+            const auto& reference = static_cast<const sql::ColumnRefExpr&>(*expression);
+            if (group_keys.find(to_lower_ascii(reference.name)) != group_keys.end() ||
+                group_keys.find(column_reference_key(reference)) != group_keys.end()) {
+                return Status::success();
+            }
+            return Status::error(
+                StatusCode::ColumnNotFound,
+                std::format("колонка \"{}\" должна быть в GROUP BY или внутри агрегата",
+                            column_reference_key(reference)));
+        }
+        case sql::ExprKind::Unary:
+            return validate_group_expression(
+                static_cast<const sql::UnaryExpr&>(*expression).operand.get(), group_keys,
+                inside_aggregate);
+        case sql::ExprKind::Binary: {
+            const auto& binary = static_cast<const sql::BinaryExpr&>(*expression);
+            Status left =
+                validate_group_expression(binary.left.get(), group_keys, inside_aggregate);
+            if (!left.ok()) {
+                return left;
+            }
+            return validate_group_expression(binary.right.get(), group_keys, inside_aggregate);
+        }
+        case sql::ExprKind::IsNull:
+            return validate_group_expression(
+                static_cast<const sql::IsNullExpr&>(*expression).operand.get(), group_keys,
+                inside_aggregate);
+        case sql::ExprKind::In: {
+            const auto& in = static_cast<const sql::InExpr&>(*expression);
+            Status operand =
+                validate_group_expression(in.operand.get(), group_keys, inside_aggregate);
+            if (!operand.ok()) {
+                return operand;
+            }
+            for (const sql::ExprPtr& value : in.values) {
+                Status item =
+                    validate_group_expression(value.get(), group_keys, inside_aggregate);
+                if (!item.ok()) {
+                    return item;
+                }
+            }
+            return Status::success();
+        }
+        case sql::ExprKind::Between: {
+            const auto& between = static_cast<const sql::BetweenExpr&>(*expression);
+            Status operand =
+                validate_group_expression(between.operand.get(), group_keys, inside_aggregate);
+            if (!operand.ok()) {
+                return operand;
+            }
+            Status low =
+                validate_group_expression(between.low.get(), group_keys, inside_aggregate);
+            if (!low.ok()) {
+                return low;
+            }
+            return validate_group_expression(between.high.get(), group_keys, inside_aggregate);
+        }
+        case sql::ExprKind::FunctionCall: {
+            const auto& call = static_cast<const sql::FunctionCallExpr&>(*expression);
+            const bool aggregate = is_aggregate_call(call.name);
+            for (const sql::ExprPtr& argument : call.args) {
+                Status status = validate_group_expression(argument.get(), group_keys,
+                                                          inside_aggregate || aggregate);
+                if (!status.ok()) {
+                    return status;
+                }
+            }
+            return Status::success();
+        }
+    }
+    return Status::success();
+}
+
+/// Ключ значения для hash join: числа сравниваются между типами.
+std::string join_key(const Value& value) {
+    if (value.is_null()) {
+        return {};
+    }
+    if (is_numeric(value.type())) {
+        return std::format("N:{:.17g}", value.as_double());
+    }
+    if (value.type() == TypeId::Bool) {
+        return value.as_bool() ? "B:1" : "B:0";
+    }
+    if (value.type() == TypeId::Varchar) {
+        return "V:" + value.as_varchar();
+    }
+    return "O:" + value.to_string();
+}
+
+/// Вычислить агрегат по группе строк.
+Result<Value> compute_aggregate(const sql::FunctionCallExpr& call,
+                                const std::vector<Row>& rows, const RowContext& context) {
+    const bool count = iequals(call.name, "COUNT");
+    if (call.star) {
+        if (!count) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 std::format("{} не принимает *", call.name));
+        }
+    } else if (call.args.size() != 1) {
+        return Status::error(StatusCode::InvalidArgument,
+                             std::format("{} ожидает один аргумент", call.name));
+    }
+
+    const bool sum = iequals(call.name, "SUM");
+    const bool avg = iequals(call.name, "AVG");
+    const bool min = iequals(call.name, "MIN");
+    const bool max = iequals(call.name, "MAX");
+
+    std::uint64_t count_rows = 0;
+    std::uint64_t value_count = 0;
+    bool any = false;
+    bool use_double = false;
+    double double_sum = 0.0;
+    std::int64_t int_sum = 0;
+    Value best;
+
+    for (const Row& row : rows) {
+        Value value;
+        if (!call.star) {
+            auto evaluated = evaluate_expression(*call.args[0], row, context);
+            if (!evaluated.ok()) {
+                return evaluated.status();
+            }
+            value = std::move(evaluated).value();
+            if (value.is_null()) {
+                continue;
+            }
+        }
+        if (count) {
+            ++count_rows;
+            continue;
+        }
+        ++value_count;
+        if (sum || avg) {
+            if (!is_numeric(value.type())) {
+                return Status::error(StatusCode::TypeMismatch,
+                                     std::format("{} применим только к числам", call.name));
+            }
+            use_double = use_double || value.type() == TypeId::Double;
+            double_sum += value.as_double();
+            int_sum += value.type() == TypeId::Int
+                           ? static_cast<std::int64_t>(value.as_int())
+                           : value.as_bigint();
+            any = true;
+            continue;
+        }
+        if (min || max) {
+            if (!any) {
+                best = value;
+                any = true;
+                continue;
+            }
+            const std::strong_ordering ordering = value.total_order(best);
+            if ((min && ordering < 0) || (max && ordering > 0)) {
+                best = value;
+            }
+            continue;
+        }
+        return Status::error(StatusCode::NotImplemented,
+                             std::format("агрегат {} не поддерживается", call.name));
+    }
+
+    if (count) {
+        return Value::make_bigint(static_cast<std::int64_t>(count_rows));
+    }
+    if (!any) {
+        return Value::null();
+    }
+    if (sum) {
+        return use_double ? Value::make_double(double_sum)
+                          : Value::make_bigint(int_sum);
+    }
+    if (avg) {
+        return Value::make_double(double_sum / static_cast<double>(value_count));
+    }
+    return best;
+}
+
 /// Уникальный строковый ключ одного значения.
 std::string value_key(const Value& value) {
     std::string key;
@@ -1158,278 +1532,520 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
         return result;
     }
 
-    auto table = catalog_.find_table(statement.from_table);
-    if (!table.ok()) {
-        return table.status();
+    auto first_table = catalog_.find_table(statement.from_table);
+    if (!first_table.ok()) {
+        return first_table.status();
     }
-    auto heap = table_heap(statement.from_table);
-    if (!heap.ok()) {
-        return heap.status();
+    auto first_heap = table_heap(statement.from_table);
+    if (!first_heap.ok()) {
+        return first_heap.status();
     }
 
-    const Schema& schema = table.value()->schema;
-    RowContext context{&schema, table.value()->name, statement.from_alias};
+    std::vector<SourceInfo> sources;
+    std::vector<exec::RowSource> row_sources;
+    auto rebuild_sources = [&]() {
+        row_sources.clear();
+        row_sources.reserve(sources.size());
+        for (const SourceInfo& source : sources) {
+            row_sources.push_back(exec::RowSource{&source.table->schema, source.table->name,
+                                                  source.alias, source.offset});
+        }
+    };
+
+    SourceInfo first_source;
+    first_source.table = first_table.value();
+    first_source.heap = first_heap.value();
+    first_source.alias = statement.from_alias;
+    first_source.offset = 0;
+    first_source.width = first_table.value()->schema.size();
+    sources.push_back(first_source);
+    rebuild_sources();
+
+    std::size_t width = first_source.width;
+    std::vector<Row> rows;
+    std::uint32_t pages_read = 0;
+    std::string scan_label = "SeqScan";
+    bool used_hash = false;
+    bool used_nested = false;
+
+    if (statement.joins.empty()) {
+        const std::optional<IndexPredicate> predicate =
+            make_index_predicate(*first_table.value(), statement.where.get());
+        if (predicate.has_value()) {
+            const Column& key_column = first_table.value()->schema.at(predicate->column);
+            BPlusTree tree(*buffer_pool_, predicate->index->root_page_id, key_column.type,
+                           predicate->index->unique);
+            auto rids = tree.range(predicate->has_low ? &predicate->low : nullptr,
+                                   predicate->has_high ? &predicate->high : nullptr);
+            if (!rids.ok()) {
+                return rids.status();
+            }
+            rows.reserve(rids.value().size());
+            for (const RID& rid : rids.value()) {
+                auto bytes = first_heap.value()->get_tuple(rid);
+                if (!bytes.ok()) {
+                    if (bytes.status().code() == StatusCode::PageNotFound) {
+                        continue;
+                    }
+                    return bytes.status();
+                }
+                auto decoded = decode_row(first_table.value()->schema, bytes.value());
+                if (!decoded.ok()) {
+                    return decoded.status();
+                }
+                rows.push_back(std::move(decoded).value());
+            }
+            pages_read = static_cast<std::uint32_t>(rows.size());
+            scan_label = std::format("IndexScan {} using {}", first_table.value()->name,
+                                     predicate->index->name);
+        } else {
+            auto loaded = load_rows(*first_table.value(), *first_heap.value(), pages_read);
+            if (!loaded.ok()) {
+                return loaded.status();
+            }
+            rows = std::move(loaded).value();
+        }
+    } else {
+        auto loaded = load_rows(*first_table.value(), *first_heap.value(), pages_read);
+        if (!loaded.ok()) {
+            return loaded.status();
+        }
+        rows = std::move(loaded).value();
+
+        for (const sql::JoinClause& join : statement.joins) {
+            auto right_table = catalog_.find_table(join.table);
+            if (!right_table.ok()) {
+                return right_table.status();
+            }
+            auto right_heap = table_heap(join.table);
+            if (!right_heap.ok()) {
+                return right_heap.status();
+            }
+            std::uint32_t right_pages = 0;
+            auto right_rows = load_rows(*right_table.value(), *right_heap.value(), right_pages);
+            if (!right_rows.ok()) {
+                return right_rows.status();
+            }
+            pages_read += right_pages;
+
+            SourceInfo right_source;
+            right_source.table = right_table.value();
+            right_source.heap = right_heap.value();
+            right_source.alias = join.alias;
+            right_source.offset = width;
+            right_source.width = right_table.value()->schema.size();
+
+            std::vector<exec::RowSource> join_sources = row_sources;
+            join_sources.push_back(exec::RowSource{&right_table.value()->schema,
+                                                   right_table.value()->name, join.alias,
+                                                   right_source.offset});
+            RowContext join_context;
+            join_context.sources = &join_sources;
+
+            if (join.on == nullptr) {
+                return Status::error(StatusCode::InvalidArgument, "JOIN требует условие ON");
+            }
+            const Status bound = Binder::bind_expression(*join.on, join_context);
+            if (!bound.ok()) {
+                return bound;
+            }
+            if (contains_aggregate(join.on.get())) {
+                return Status::error(StatusCode::InvalidArgument,
+                                     "агрегаты в ON не поддерживаются");
+            }
+
+            std::optional<std::size_t> left_key;
+            std::optional<std::size_t> right_key;
+            if (join.on->kind() == sql::ExprKind::Binary) {
+                const auto& binary = static_cast<const sql::BinaryExpr&>(*join.on);
+                if (binary.op == sql::BinaryExpr::Op::Eq &&
+                    binary.left->kind() == sql::ExprKind::ColumnRef &&
+                    binary.right->kind() == sql::ExprKind::ColumnRef) {
+                    auto left_resolved = exec::resolve_column(
+                        static_cast<const sql::ColumnRefExpr&>(*binary.left), join_context);
+                    auto right_resolved = exec::resolve_column(
+                        static_cast<const sql::ColumnRefExpr&>(*binary.right), join_context);
+                    if (left_resolved.ok() && right_resolved.ok()) {
+                        const std::size_t left_index = left_resolved.value().index;
+                        const std::size_t right_index = right_resolved.value().index;
+                        if (left_index < width && right_index >= right_source.offset) {
+                            left_key = left_index;
+                            right_key = right_index - right_source.offset;
+                        } else if (right_index < width &&
+                                   left_index >= right_source.offset) {
+                            left_key = right_index;
+                            right_key = left_index - right_source.offset;
+                        }
+                    }
+                }
+            }
+
+            std::vector<Row> joined;
+            if (left_key.has_value() && right_key.has_value()) {
+                used_hash = true;
+                std::unordered_map<std::string, std::vector<std::size_t>> buckets;
+                for (std::size_t i = 0; i < right_rows.value().size(); ++i) {
+                    const Value& value = right_rows.value()[i][*right_key];
+                    if (value.is_null()) {
+                        continue;
+                    }
+                    buckets[join_key(value)].push_back(i);
+                }
+                for (const Row& left : rows) {
+                    bool matched = false;
+                    const Value& value = left[*left_key];
+                    if (!value.is_null()) {
+                        const auto found = buckets.find(join_key(value));
+                        if (found != buckets.end()) {
+                            for (const std::size_t index : found->second) {
+                                Row combined = left;
+                                combined.insert(combined.end(),
+                                                right_rows.value()[index].begin(),
+                                                right_rows.value()[index].end());
+                                joined.push_back(std::move(combined));
+                                matched = true;
+                            }
+                        }
+                    }
+                    if (!matched && join.left) {
+                        Row combined = left;
+                        combined.resize(width + right_source.width, Value::null());
+                        joined.push_back(std::move(combined));
+                    }
+                }
+            } else {
+                used_nested = true;
+                for (const Row& left : rows) {
+                    bool matched = false;
+                    for (const Row& right : right_rows.value()) {
+                        Row combined = left;
+                        combined.insert(combined.end(), right.begin(), right.end());
+                        auto truth = evaluate_truth(*join.on, combined, join_context);
+                        if (!truth.ok()) {
+                            return truth.status();
+                        }
+                        if (truth.value().has_value() && *truth.value()) {
+                            joined.push_back(std::move(combined));
+                            matched = true;
+                        }
+                    }
+                    if (!matched && join.left) {
+                        Row combined = left;
+                        combined.resize(width + right_source.width, Value::null());
+                        joined.push_back(std::move(combined));
+                    }
+                }
+            }
+
+            rows = std::move(joined);
+            sources.push_back(right_source);
+            width += right_source.width;
+            rebuild_sources();
+        }
+
+        if (used_hash && used_nested) {
+            scan_label = "Join (Hash + NestedLoop)";
+        } else if (used_hash) {
+            scan_label = "HashJoin";
+        } else {
+            scan_label = "NestedLoopJoin";
+        }
+    }
+
+    RowContext context;
+    context.sources = &row_sources;
 
     const Status where_bound = Binder::bind_where(statement.where.get(), context);
     if (!where_bound.ok()) {
         return where_bound;
     }
-
-    const bool has_function = std::any_of(
-        statement.items.begin(), statement.items.end(), [](const sql::SelectItem& item) {
-            return item.expr != nullptr && item.expr->kind() == sql::ExprKind::FunctionCall;
-        });
-
-    if (has_function) {
-        if (statement.distinct) {
-            return Status::error(StatusCode::NotImplemented,
-                                 "COUNT(DISTINCT ...) появится позже");
-        }
-        if (!statement.order_by.empty()) {
-            return Status::error(StatusCode::NotImplemented,
-                                 "ORDER BY вместе с COUNT пока не поддерживается");
-        }
-
-        std::vector<CountSpec> counts;
-        for (const sql::SelectItem& item : statement.items) {
-            if (item.expr == nullptr || item.expr->kind() != sql::ExprKind::FunctionCall) {
-                return Status::error(StatusCode::NotImplemented,
-                                     "смешивать COUNT и обычные колонки пока нельзя");
-            }
-            const auto& call = static_cast<const sql::FunctionCallExpr&>(*item.expr);
-            if (!iequals(call.name, "COUNT")) {
-                return Status::error(StatusCode::NotImplemented,
-                                     std::format("функция {} появится на этапе 6", call.name));
-            }
-            const Status bound = Binder::bind_expression(call, context);
-            if (!bound.ok()) {
-                return bound;
-            }
-
-            CountSpec spec;
-            spec.star = call.star;
-            if (call.star) {
-                spec.header = item.alias.empty() ? "COUNT(*)" : item.alias;
-            } else {
-                if (call.args.size() != 1 || call.args[0]->kind() != sql::ExprKind::ColumnRef) {
-                    return Status::error(StatusCode::NotImplemented,
-                                         "COUNT поддерживает * или имя колонки");
-                }
-                const auto& ref = static_cast<const sql::ColumnRefExpr&>(*call.args[0]);
-                const auto index = schema.index_of(ref.name);
-                if (!index.has_value()) {
-                    return Status::error(
-                        StatusCode::ColumnNotFound,
-                        std::format("колонка \"{}\" не найдена в таблице \"{}\"", ref.name,
-                                    table.value()->name));
-                }
-                spec.column = *index;
-                spec.header = item.alias.empty() ? std::format("COUNT({})", schema.at(*index).name)
-                                                 : item.alias;
-            }
-            counts.push_back(std::move(spec));
-        }
-
-        auto scan = heap.value()->scan();
-        if (!scan.ok()) {
-            return scan.status();
-        }
-
-        const bool needs_decode = std::any_of(counts.begin(), counts.end(),
-                                              [](const CountSpec& spec) { return !spec.star; });
-        std::vector<std::uint64_t> totals(counts.size(), 0);
-        std::uint64_t matched_rows = 0;
-
-        for (const StoredTuple& stored : scan.value().tuples) {
-            auto values = decode_row(schema, stored.data);
-            if (!values.ok()) {
-                return values.status();
-            }
-            auto matched = matches_where(statement.where.get(), values.value(), context);
-            if (!matched.ok()) {
-                return matched.status();
-            }
-            if (!matched.value()) {
-                continue;
-            }
-            ++matched_rows;
-            if (!needs_decode) {
-                for (std::uint64_t& total : totals) {
-                    ++total;
-                }
-                continue;
-            }
-            for (std::size_t i = 0; i < counts.size(); ++i) {
-                if (counts[i].star || !values.value()[counts[i].column].is_null()) {
-                    ++totals[i];
-                }
-            }
-        }
-
-        exec::SelectResult result;
-        Row row;
-        for (std::size_t i = 0; i < counts.size(); ++i) {
-            result.headers.push_back(counts[i].header);
-            row.push_back(Value::make_bigint(static_cast<std::int64_t>(totals[i])));
-        }
-        result.rows.push_back(std::move(row));
-
-        std::vector<Row> limited = std::move(result.rows);
-        apply_limit_offset(limited, statement.has_limit, statement.limit, statement.has_offset,
-                           statement.offset);
-        result.rows = std::move(limited);
-        result.summary = std::format("SELECT  ·  строк: {}  ·  SeqScan  ·  страниц: {}",
-                                     result.rows.size(), scan.value().pages_read);
-        const double seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        record_query(seconds, scan.value().pages_read, matched_rows, result.summary);
-        return result;
+    if (contains_aggregate(statement.where.get())) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "агрегаты в WHERE не поддерживаются");
     }
 
-    std::vector<OutputColumn> columns;
-    std::unordered_map<std::string, const sql::Expr*> aliases;
-
-    if (statement.items.size() == 1 && statement.items.front().star) {
-        columns.reserve(schema.size());
-        for (std::size_t i = 0; i < schema.size(); ++i) {
-            columns.push_back(OutputColumn{nullptr, i, schema.at(i).name});
-        }
-    } else {
-        for (const sql::SelectItem& item : statement.items) {
-            if (item.star) {
-                return Status::error(StatusCode::NotImplemented,
-                                     "SELECT * нельзя смешивать с другими выражениями");
-            }
-            if (item.expr == nullptr) {
-                return Status::error(StatusCode::Internal, "пустое выражение SELECT");
-            }
+    for (const sql::SelectItem& item : statement.items) {
+        if (!item.star && item.expr != nullptr) {
             const Status bound = Binder::bind_expression(*item.expr, context);
             if (!bound.ok()) {
                 return bound;
             }
-            columns.push_back(OutputColumn{item.expr.get(), std::nullopt, select_header(item)});
-            if (!item.alias.empty()) {
-                aliases[to_lower_ascii(item.alias)] = item.expr.get();
-            }
         }
     }
-
-    std::vector<SortKey> sort_keys;
-    sort_keys.reserve(statement.order_by.size());
-    for (const sql::OrderByItem& item : statement.order_by) {
-        const sql::Expr* expression = item.expr.get();
-        if (item.expr->kind() == sql::ExprKind::ColumnRef) {
-            const auto& reference = static_cast<const sql::ColumnRefExpr&>(*item.expr);
-            if (reference.table.empty()) {
-                const auto found = aliases.find(to_lower_ascii(reference.name));
-                if (found != aliases.end()) {
-                    expression = found->second;
-                }
-            }
-        }
-        const Status bound = Binder::bind_expression(*expression, context);
+    for (const sql::ExprPtr& group : statement.group_by) {
+        const Status bound = Binder::bind_expression(*group, context);
         if (!bound.ok()) {
             return bound;
         }
-        sort_keys.push_back(SortKey{expression, item.descending});
+        if (contains_aggregate(group.get())) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "агрегаты в GROUP BY не поддерживаются");
+        }
+    }
+    if (statement.having != nullptr) {
+        const Status bound = Binder::bind_expression(*statement.having, context);
+        if (!bound.ok()) {
+            return bound;
+        }
     }
 
-    std::vector<StoredTuple> tuples;
-    std::uint32_t pages_read = 0;
-    std::string scan_label = "SeqScan";
-
-    const std::optional<IndexPredicate> predicate =
-        make_index_predicate(*table.value(), statement.where.get());
-    if (predicate.has_value()) {
-        const Column& key_column = schema.at(predicate->column);
-        BPlusTree tree(*buffer_pool_, predicate->index->root_page_id, key_column.type,
-                       predicate->index->unique);
-        auto rids = tree.range(predicate->has_low ? &predicate->low : nullptr,
-                               predicate->has_high ? &predicate->high : nullptr);
-        if (!rids.ok()) {
-            return rids.status();
-        }
-        tuples.reserve(rids.value().size());
-        for (const RID& rid : rids.value()) {
-            auto bytes = heap.value()->get_tuple(rid);
-            if (!bytes.ok()) {
-                if (bytes.status().code() == StatusCode::PageNotFound) {
-                    continue;
-                }
-                return bytes.status();
-            }
-            tuples.push_back(StoredTuple{rid, std::move(bytes).value()});
-        }
-        pages_read = static_cast<std::uint32_t>(tuples.size());
-        scan_label = std::format("IndexScan {} using {}", table.value()->name,
-                                 predicate->index->name);
-    } else {
-        auto scan = heap.value()->scan();
-        if (!scan.ok()) {
-            return scan.status();
-        }
-        tuples = std::move(scan.value().tuples);
-        pages_read = scan.value().pages_read;
-    }
-
-    std::vector<ProjectedRow> projected;
-    projected.reserve(tuples.size());
-    std::unordered_set<std::string> seen;
-
-    for (const StoredTuple& stored : tuples) {
-        auto source = decode_row(schema, stored.data);
-        if (!source.ok()) {
-            return source.status();
-        }
-        auto matched = matches_where(statement.where.get(), source.value(), context);
+    std::vector<Row> filtered;
+    filtered.reserve(rows.size());
+    for (const Row& row : rows) {
+        auto matched = matches_where(statement.where.get(), row, context);
         if (!matched.ok()) {
             return matched.status();
         }
-        if (!matched.value()) {
-            continue;
+        if (matched.value()) {
+            filtered.push_back(row);
+        }
+    }
+
+    std::vector<const sql::FunctionCallExpr*> aggregate_calls;
+    for (const sql::SelectItem& item : statement.items) {
+        Status status = collect_aggregate_calls(item.expr.get(), aggregate_calls);
+        if (!status.ok()) {
+            return status;
+        }
+    }
+    Status having_calls = collect_aggregate_calls(statement.having.get(), aggregate_calls);
+    if (!having_calls.ok()) {
+        return having_calls;
+    }
+    for (const sql::OrderByItem& item : statement.order_by) {
+        Status status = collect_aggregate_calls(item.expr.get(), aggregate_calls);
+        if (!status.ok()) {
+            return status;
+        }
+    }
+
+    const bool grouping = !statement.group_by.empty() || !aggregate_calls.empty() ||
+                          statement.having != nullptr;
+
+    std::unordered_map<std::string, const sql::Expr*> aliases;
+    for (const sql::SelectItem& item : statement.items) {
+        if (!item.alias.empty() && item.expr != nullptr) {
+            aliases[to_lower_ascii(item.alias)] = item.expr.get();
+        }
+    }
+
+    std::vector<ProjectedRow> projected;
+    std::vector<std::string> headers;
+
+    if (grouping) {
+        for (const sql::SelectItem& item : statement.items) {
+            if (item.star || item.expr == nullptr) {
+                return Status::error(StatusCode::InvalidArgument,
+                                     "SELECT * несовместим с GROUP BY/агрегатами");
+            }
+            headers.push_back(select_header(item));
         }
 
-        Row output;
-        output.reserve(columns.size());
-        for (const OutputColumn& column : columns) {
-            if (column.column.has_value()) {
-                output.push_back(source.value()[*column.column]);
-            } else {
-                auto value = evaluate_expression(*column.expression, source.value(), context);
+        std::unordered_set<std::string> group_keys;
+        for (const sql::ExprPtr& group : statement.group_by) {
+            collect_column_keys(group.get(), group_keys);
+        }
+        for (const sql::SelectItem& item : statement.items) {
+            Status status = validate_group_expression(item.expr.get(), group_keys);
+            if (!status.ok()) {
+                return status;
+            }
+        }
+        Status having_status = validate_group_expression(statement.having.get(), group_keys);
+        if (!having_status.ok()) {
+            return having_status;
+        }
+
+        struct GroupBucket {
+            Row representative;
+            std::vector<Row> rows;
+        };
+        std::vector<GroupBucket> groups;
+        if (statement.group_by.empty()) {
+            GroupBucket bucket;
+            if (!filtered.empty()) {
+                bucket.representative = filtered.front();
+            }
+            bucket.rows = filtered;
+            groups.push_back(std::move(bucket));
+        } else {
+            std::unordered_map<std::string, std::size_t> group_index;
+            for (const Row& row : filtered) {
+                Row key_values;
+                key_values.reserve(statement.group_by.size());
+                for (const sql::ExprPtr& group : statement.group_by) {
+                    auto value = evaluate_expression(*group, row, context);
+                    if (!value.ok()) {
+                        return value.status();
+                    }
+                    key_values.push_back(std::move(value).value());
+                }
+                const std::string key = row_key(key_values);
+                const auto found = group_index.find(key);
+                if (found == group_index.end()) {
+                    group_index.emplace(key, groups.size());
+                    GroupBucket bucket;
+                    bucket.representative = row;
+                    bucket.rows.push_back(row);
+                    groups.push_back(std::move(bucket));
+                } else {
+                    groups[found->second].rows.push_back(row);
+                }
+            }
+        }
+
+        std::unordered_set<std::string> seen;
+        for (const GroupBucket& group : groups) {
+            exec::AggregateValues aggregate_values;
+            for (const sql::FunctionCallExpr* call : aggregate_calls) {
+                auto value = compute_aggregate(*call, group.rows, context);
+                if (!value.ok()) {
+                    return value.status();
+                }
+                aggregate_values.emplace(call, std::move(value).value());
+            }
+
+            if (statement.having != nullptr) {
+                auto truth = evaluate_truth(*statement.having, group.representative, context,
+                                            &aggregate_values);
+                if (!truth.ok()) {
+                    return truth.status();
+                }
+                if (!truth.value().has_value() || !*truth.value()) {
+                    continue;
+                }
+            }
+
+            Row output;
+            output.reserve(statement.items.size());
+            for (const sql::SelectItem& item : statement.items) {
+                auto value = evaluate_expression(*item.expr, group.representative, context,
+                                                 &aggregate_values);
                 if (!value.ok()) {
                     return value.status();
                 }
                 output.push_back(std::move(value).value());
             }
-        }
 
-        if (statement.distinct) {
-            const std::string key = row_key(output);
-            if (!seen.insert(key).second) {
-                continue;
+            if (statement.distinct) {
+                if (!seen.insert(row_key(output)).second) {
+                    continue;
+                }
+            }
+
+            std::vector<Value> keys;
+            keys.reserve(statement.order_by.size());
+            for (const sql::OrderByItem& item : statement.order_by) {
+                const sql::Expr* expression = item.expr.get();
+                if (item.expr->kind() == sql::ExprKind::ColumnRef) {
+                    const auto& reference =
+                        static_cast<const sql::ColumnRefExpr&>(*item.expr);
+                    if (reference.table.empty()) {
+                        const auto found = aliases.find(to_lower_ascii(reference.name));
+                        if (found != aliases.end()) {
+                            expression = found->second;
+                        }
+                    }
+                }
+                auto value = evaluate_expression(*expression, group.representative, context,
+                                                 &aggregate_values);
+                if (!value.ok()) {
+                    return value.status();
+                }
+                keys.push_back(std::move(value).value());
+            }
+            projected.push_back(ProjectedRow{std::move(output), std::move(keys)});
+        }
+    } else {
+        std::vector<OutputColumn> columns;
+        if (statement.items.size() == 1 && statement.items.front().star) {
+            columns.reserve(width);
+            for (std::size_t i = 0; i < width; ++i) {
+                std::string header;
+                for (const SourceInfo& source : sources) {
+                    if (i >= source.offset && i < source.offset + source.width) {
+                        header = source.table->schema.at(i - source.offset).name;
+                        break;
+                    }
+                }
+                columns.push_back(OutputColumn{nullptr, i, std::move(header)});
+            }
+        } else {
+            for (const sql::SelectItem& item : statement.items) {
+                if (item.star) {
+                    return Status::error(StatusCode::NotImplemented,
+                                         "SELECT * нельзя смешивать с другими выражениями");
+                }
+                if (item.expr == nullptr) {
+                    return Status::error(StatusCode::Internal, "пустое выражение SELECT");
+                }
+                columns.push_back(
+                    OutputColumn{item.expr.get(), std::nullopt, select_header(item)});
             }
         }
 
-        std::vector<Value> keys;
-        keys.reserve(sort_keys.size());
-        for (const SortKey& sort_key : sort_keys) {
-            auto value = evaluate_expression(*sort_key.expression, source.value(), context);
-            if (!value.ok()) {
-                return value.status();
+        std::vector<SortKey> sort_keys;
+        sort_keys.reserve(statement.order_by.size());
+        for (const sql::OrderByItem& item : statement.order_by) {
+            const sql::Expr* expression = item.expr.get();
+            if (item.expr->kind() == sql::ExprKind::ColumnRef) {
+                const auto& reference = static_cast<const sql::ColumnRefExpr&>(*item.expr);
+                if (reference.table.empty()) {
+                    const auto found = aliases.find(to_lower_ascii(reference.name));
+                    if (found != aliases.end()) {
+                        expression = found->second;
+                    }
+                }
             }
-            keys.push_back(std::move(value).value());
+            sort_keys.push_back(SortKey{expression, item.descending});
         }
-        projected.push_back(ProjectedRow{std::move(output), std::move(keys)});
+
+        std::unordered_set<std::string> seen;
+        for (const Row& row : filtered) {
+            Row output;
+            output.reserve(columns.size());
+            for (const OutputColumn& column : columns) {
+                if (column.column.has_value()) {
+                    output.push_back(row[*column.column]);
+                } else {
+                    auto value = evaluate_expression(*column.expression, row, context);
+                    if (!value.ok()) {
+                        return value.status();
+                    }
+                    output.push_back(std::move(value).value());
+                }
+            }
+            if (statement.distinct) {
+                if (!seen.insert(row_key(output)).second) {
+                    continue;
+                }
+            }
+            std::vector<Value> keys;
+            keys.reserve(sort_keys.size());
+            for (const SortKey& sort_key : sort_keys) {
+                auto value = evaluate_expression(*sort_key.expression, row, context);
+                if (!value.ok()) {
+                    return value.status();
+                }
+                keys.push_back(std::move(value).value());
+            }
+            projected.push_back(ProjectedRow{std::move(output), std::move(keys)});
+        }
+
+        headers.reserve(columns.size());
+        for (const OutputColumn& column : columns) {
+            headers.push_back(column.header);
+        }
     }
 
-    if (!sort_keys.empty()) {
+    if (!statement.order_by.empty()) {
         std::stable_sort(projected.begin(), projected.end(),
                          [&](const ProjectedRow& left, const ProjectedRow& right) {
-                             for (std::size_t i = 0; i < sort_keys.size(); ++i) {
-                                 const int cmp = compare_sort_values(left.sort_keys[i],
-                                                                     right.sort_keys[i]);
+                             for (std::size_t i = 0; i < statement.order_by.size(); ++i) {
+                                 const int cmp =
+                                     compare_sort_values(left.sort_keys[i], right.sort_keys[i]);
                                  if (cmp != 0) {
-                                     return sort_keys[i].descending ? cmp > 0 : cmp < 0;
+                                     return statement.order_by[i].descending ? cmp > 0 : cmp < 0;
                                  }
                              }
                              return false;
@@ -1440,10 +2056,7 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
                        statement.offset);
 
     exec::SelectResult result;
-    result.headers.reserve(columns.size());
-    for (const OutputColumn& column : columns) {
-        result.headers.push_back(column.header);
-    }
+    result.headers = std::move(headers);
     result.rows.reserve(projected.size());
     for (ProjectedRow& row : projected) {
         result.rows.push_back(std::move(row.values));
@@ -1673,17 +2286,42 @@ Result<std::string> Database::explain(const sql::Statement& statement) {
                 return std::string{"Project (без FROM)\n"};
             }
 
-            auto table = catalog_.find_table(select.from_table);
-            if (!table.ok()) {
-                return table.status();
+            auto first_table = catalog_.find_table(select.from_table);
+            if (!first_table.ok()) {
+                return first_table.status();
             }
-            RowContext context{&table.value()->schema, table.value()->name, select.from_alias};
+
+            std::vector<exec::RowSource> row_sources;
+            row_sources.push_back(exec::RowSource{&first_table.value()->schema,
+                                                  first_table.value()->name,
+                                                  select.from_alias, 0});
+            std::size_t width = first_table.value()->schema.size();
+            for (const sql::JoinClause& join : select.joins) {
+                auto joined = catalog_.find_table(join.table);
+                if (!joined.ok()) {
+                    return joined.status();
+                }
+                row_sources.push_back(exec::RowSource{&joined.value()->schema,
+                                                      joined.value()->name, join.alias, width});
+                width += joined.value()->schema.size();
+                RowContext join_context;
+                join_context.sources = &row_sources;
+                if (join.on == nullptr) {
+                    return Status::error(StatusCode::InvalidArgument,
+                                         "JOIN требует условие ON");
+                }
+                const Status join_bound = Binder::bind_expression(*join.on, join_context);
+                if (!join_bound.ok()) {
+                    return join_bound;
+                }
+            }
+
+            RowContext context;
+            context.sources = &row_sources;
             const Status bound = Binder::bind_where(select.where.get(), context);
             if (!bound.ok()) {
                 return bound;
             }
-            const std::optional<IndexPredicate> predicate =
-                make_index_predicate(*table.value(), select.where.get());
             for (const sql::SelectItem& item : select.items) {
                 if (!item.star && item.expr != nullptr) {
                     const Status item_bound = Binder::bind_expression(*item.expr, context);
@@ -1692,12 +2330,54 @@ Result<std::string> Database::explain(const sql::Statement& statement) {
                     }
                 }
             }
+            for (const sql::ExprPtr& group : select.group_by) {
+                const Status group_bound = Binder::bind_expression(*group, context);
+                if (!group_bound.ok()) {
+                    return group_bound;
+                }
+            }
+            if (select.having != nullptr) {
+                const Status having_bound = Binder::bind_expression(*select.having, context);
+                if (!having_bound.ok()) {
+                    return having_bound;
+                }
+            }
+            std::unordered_set<std::string> aliases;
+            for (const sql::SelectItem& item : select.items) {
+                if (!item.alias.empty()) {
+                    aliases.insert(to_lower_ascii(item.alias));
+                }
+            }
             for (const sql::OrderByItem& item : select.order_by) {
+                bool is_alias = false;
+                if (item.expr->kind() == sql::ExprKind::ColumnRef) {
+                    const auto& reference = static_cast<const sql::ColumnRefExpr&>(*item.expr);
+                    is_alias = reference.table.empty() &&
+                               aliases.find(to_lower_ascii(reference.name)) != aliases.end();
+                }
+                if (is_alias) {
+                    continue;
+                }
                 const Status order_bound = Binder::bind_expression(*item.expr, context);
                 if (!order_bound.ok()) {
                     return order_bound;
                 }
             }
+
+            std::vector<const sql::FunctionCallExpr*> aggregate_calls;
+            for (const sql::SelectItem& item : select.items) {
+                Status status = collect_aggregate_calls(item.expr.get(), aggregate_calls);
+                if (!status.ok()) {
+                    return status;
+                }
+            }
+            Status having_calls =
+                collect_aggregate_calls(select.having.get(), aggregate_calls);
+            if (!having_calls.ok()) {
+                return having_calls;
+            }
+            const bool grouping = !select.group_by.empty() || !aggregate_calls.empty() ||
+                                  select.having != nullptr;
 
             std::string plan;
             std::size_t level = 0;
@@ -1713,12 +2393,22 @@ Result<std::string> Database::explain(const sql::Statement& statement) {
                 plan += plan_line(level++, "Distinct");
             }
 
-            const bool has_count = std::any_of(
-                select.items.begin(), select.items.end(), [](const sql::SelectItem& item) {
-                    return item.expr != nullptr &&
-                           item.expr->kind() == sql::ExprKind::FunctionCall;
-                });
-            if (has_count) {
+            if (!select.group_by.empty()) {
+                std::string group = "GroupBy [";
+                for (std::size_t i = 0; i < select.group_by.size(); ++i) {
+                    if (i > 0) {
+                        group += ", ";
+                    }
+                    group += format_expression(*select.group_by[i]);
+                }
+                group += ']';
+                plan += plan_line(level++, group);
+            }
+            if (select.having != nullptr) {
+                plan += plan_line(level++, "Having (" + format_expression(*select.having) + ")");
+            }
+
+            if (grouping && select.group_by.empty()) {
                 std::string aggregates = "Aggregate [";
                 for (std::size_t i = 0; i < select.items.size(); ++i) {
                     if (i > 0) {
@@ -1743,12 +2433,30 @@ Result<std::string> Database::explain(const sql::Statement& statement) {
             if (select.where != nullptr) {
                 plan += plan_line(level++, "Filter (" + format_expression(*select.where) + ")");
             }
-            if (predicate.has_value()) {
-                plan += plan_line(level, std::format("IndexScan {} using {}",
-                                                     table.value()->name,
-                                                     predicate->index->name));
-            } else {
-                plan += plan_line(level, "SeqScan " + table.value()->name);
+
+            if (select.joins.empty()) {
+                const std::optional<IndexPredicate> predicate =
+                    make_index_predicate(*first_table.value(), select.where.get());
+                if (predicate.has_value()) {
+                    plan += plan_line(level, std::format("IndexScan {} using {}",
+                                                         first_table.value()->name,
+                                                         predicate->index->name));
+                } else {
+                    plan += plan_line(level, "SeqScan " + first_table.value()->name);
+                }
+                return plan;
+            }
+
+            for (const sql::JoinClause& join : select.joins) {
+                const std::string kind = join.left ? "LeftJoin" : "Join";
+                const std::string condition =
+                    join.on != nullptr ? format_expression(*join.on) : "?";
+                plan += plan_line(level++, std::format("{} {} ON ({})", kind, join.table,
+                                                       condition));
+            }
+            plan += plan_line(level, "SeqScan " + first_table.value()->name);
+            for (const sql::JoinClause& join : select.joins) {
+                plan += plan_line(level, "SeqScan " + join.table);
             }
             return plan;
         }
