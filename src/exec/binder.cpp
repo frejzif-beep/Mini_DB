@@ -13,20 +13,6 @@
 namespace minidb::exec {
 namespace {
 
-/// Проверить квалификатор таблицы.
-Status check_qualifier(const sql::ColumnRefExpr& reference, const RowContext& context) {
-    if (reference.table.empty()) {
-        return Status::success();
-    }
-    if (iequals(reference.table, context.table) || iequals(reference.table, context.alias)) {
-        return Status::success();
-    }
-    return Status::error(
-        StatusCode::ColumnNotFound,
-        std::format("таблица \"{}\" не совпадает с текущей таблицей \"{}\"", reference.table,
-                    context.table));
-}
-
 /// Тип результата арифметики.
 TypeId arithmetic_type(TypeId left, TypeId right) {
     if (left == TypeId::Invalid || right == TypeId::Invalid) {
@@ -48,21 +34,11 @@ Result<TypeId> Binder::infer_type(const sql::Expr& expression, const RowContext&
 
         case sql::ExprKind::ColumnRef: {
             const auto& reference = static_cast<const sql::ColumnRefExpr&>(expression);
-            const Status qualifier = check_qualifier(reference, context);
-            if (!qualifier.ok()) {
-                return qualifier;
+            auto resolved = resolve_column(reference, context);
+            if (!resolved.ok()) {
+                return resolved.status();
             }
-            if (context.schema == nullptr) {
-                return Status::error(StatusCode::Internal, "не задана схема строки");
-            }
-            const auto index = context.schema->index_of(reference.name);
-            if (!index.has_value()) {
-                return Status::error(
-                    StatusCode::ColumnNotFound,
-                    std::format("колонка \"{}\" не найдена в таблице \"{}\"", reference.name,
-                                context.table));
-            }
-            return context.schema->at(*index).type;
+            return resolved.value().column->type;
         }
 
         case sql::ExprKind::Unary: {
@@ -164,6 +140,32 @@ Result<TypeId> Binder::infer_type(const sql::Expr& expression, const RowContext&
             }
 
             if (iequals(call.name, "COUNT")) {
+                if (!call.star && call.args.size() != 1) {
+                    return Status::error(StatusCode::InvalidArgument,
+                                         "COUNT ожидает * или один аргумент");
+                }
+                return TypeId::BigInt;
+            }
+            if (iequals(call.name, "SUM") || iequals(call.name, "AVG") ||
+                iequals(call.name, "MIN") || iequals(call.name, "MAX")) {
+                if (call.star || call.args.size() != 1) {
+                    return Status::error(StatusCode::InvalidArgument,
+                                         std::format("{} ожидает один аргумент", call.name));
+                }
+                auto argument = infer_type(*call.args[0], context);
+                if (!argument.ok()) {
+                    return argument.status();
+                }
+                if (iequals(call.name, "MIN") || iequals(call.name, "MAX")) {
+                    return argument.value();
+                }
+                if (argument.value() != TypeId::Invalid && !is_numeric(argument.value())) {
+                    return Status::error(StatusCode::TypeMismatch,
+                                         std::format("{} применим только к числам", call.name));
+                }
+                if (iequals(call.name, "AVG") || argument.value() == TypeId::Double) {
+                    return TypeId::Double;
+                }
                 return TypeId::BigInt;
             }
             if (iequals(call.name, "LOWER") || iequals(call.name, "UPPER")) {

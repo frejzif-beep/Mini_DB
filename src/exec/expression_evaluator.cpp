@@ -23,9 +23,64 @@ Status column_not_found(std::string_view name) {
                          std::format("колонка \"{}\" не найдена", name));
 }
 
-/// Найти индекс колонки в контексте строки.
-Result<std::size_t> resolve_column(const sql::ColumnRefExpr& reference,
-                                   const RowContext& context) {
+/// Проверить, является ли имя агрегатной функцией.
+bool is_aggregate_name(std::string_view name) noexcept {
+    return iequals(name, "COUNT") || iequals(name, "SUM") || iequals(name, "AVG") ||
+           iequals(name, "MIN") || iequals(name, "MAX");
+}
+
+}  // namespace
+
+/// Найти колонку в контексте строки (с учётом квалификатора и JOIN).
+Result<ResolvedColumn> resolve_column(const sql::ColumnRefExpr& reference,
+                                      const RowContext& context) {
+    if (context.sources != nullptr) {
+        if (!reference.table.empty()) {
+            for (const RowSource& source : *context.sources) {
+                if (!iequals(reference.table, source.table) &&
+                    !iequals(reference.table, source.alias)) {
+                    continue;
+                }
+                if (source.schema == nullptr) {
+                    return Status::error(StatusCode::Internal, "не задана схема источника");
+                }
+                const auto index = source.schema->index_of(reference.name);
+                if (!index.has_value()) {
+                    return column_not_found(reference.name);
+                }
+                return ResolvedColumn{&source.schema->at(*index), source.offset + *index};
+            }
+            return Status::error(
+                StatusCode::ColumnNotFound,
+                std::format("таблица \"{}\" не найдена в FROM/JOIN", reference.table));
+        }
+
+        const Column* found = nullptr;
+        std::size_t found_index = 0;
+        std::size_t matches = 0;
+        for (const RowSource& source : *context.sources) {
+            if (source.schema == nullptr) {
+                continue;
+            }
+            const auto index = source.schema->index_of(reference.name);
+            if (!index.has_value()) {
+                continue;
+            }
+            ++matches;
+            found = &source.schema->at(*index);
+            found_index = source.offset + *index;
+        }
+        if (matches == 0) {
+            return column_not_found(reference.name);
+        }
+        if (matches > 1) {
+            return Status::error(StatusCode::ColumnNotFound,
+                                 std::format("колонка \"{}\" неоднозначна: укажите таблицу",
+                                             reference.name));
+        }
+        return ResolvedColumn{found, found_index};
+    }
+
     if (context.schema == nullptr) {
         return Status::error(StatusCode::Internal, "не задана схема строки");
     }
@@ -39,8 +94,10 @@ Result<std::size_t> resolve_column(const sql::ColumnRefExpr& reference,
     if (!index.has_value()) {
         return column_not_found(reference.name);
     }
-    return *index;
+    return ResolvedColumn{&context.schema->at(*index), *index};
 }
+
+namespace {
 
 /// Символ бинарной операции для текста выражения.
 std::string_view binary_symbol(sql::BinaryExpr::Op op) noexcept {
@@ -198,11 +255,7 @@ Result<Value> eval_like(const Value& left, const Value& right, bool negated) {
 
 /// Вызов простой скалярной функции.
 Result<Value> eval_function(const sql::FunctionCallExpr& call, const Row& row,
-                            const RowContext& context) {
-    if (iequals(call.name, "COUNT")) {
-        return Status::error(StatusCode::NotImplemented,
-                             "COUNT вычисляется агрегатным путём, а не над строкой");
-    }
+                            const RowContext& context, const AggregateValues* aggregates) {
     if (call.star) {
         return Status::error(StatusCode::InvalidArgument,
                              std::format("функция {} не принимает *", call.name));
@@ -211,7 +264,7 @@ Result<Value> eval_function(const sql::FunctionCallExpr& call, const Row& row,
     std::vector<Value> args;
     args.reserve(call.args.size());
     for (const sql::ExprPtr& argument : call.args) {
-        auto value = evaluate_expression(*argument, row, context);
+        auto value = evaluate_expression(*argument, row, context, aggregates);
         if (!value.ok()) {
             return value.status();
         }
@@ -291,8 +344,9 @@ Result<std::optional<bool>> value_truth(const Value& value) {
 
 /// Вычислить предикат.
 Result<std::optional<bool>> evaluate_truth(const sql::Expr& expression, const Row& row,
-                                           const RowContext& context) {
-    auto value = evaluate_expression(expression, row, context);
+                                           const RowContext& context,
+                                           const AggregateValues* aggregates) {
+    auto value = evaluate_expression(expression, row, context, aggregates);
     if (!value.ok()) {
         return value.status();
     }
@@ -301,27 +355,35 @@ Result<std::optional<bool>> evaluate_truth(const sql::Expr& expression, const Ro
 
 /// Вычислить выражение над строкой.
 Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
-                                  const RowContext& context) {
+                                  const RowContext& context,
+                                  const AggregateValues* aggregates) {
+    if (aggregates != nullptr) {
+        const auto found = aggregates->find(&expression);
+        if (found != aggregates->end()) {
+            return found->second;
+        }
+    }
+
     switch (expression.kind()) {
         case sql::ExprKind::Literal:
             return static_cast<const sql::LiteralExpr&>(expression).value;
 
         case sql::ExprKind::ColumnRef: {
             const auto& reference = static_cast<const sql::ColumnRefExpr&>(expression);
-            auto index = resolve_column(reference, context);
-            if (!index.ok()) {
-                return index.status();
+            auto resolved = resolve_column(reference, context);
+            if (!resolved.ok()) {
+                return resolved.status();
             }
-            if (index.value() >= row.size()) {
+            if (resolved.value().index >= row.size()) {
                 return Status::error(StatusCode::Internal,
                                      "строка короче схемы при вычислении выражения");
             }
-            return row[index.value()];
+            return row[resolved.value().index];
         }
 
         case sql::ExprKind::Unary: {
             const auto& unary = static_cast<const sql::UnaryExpr&>(expression);
-            auto operand = evaluate_expression(*unary.operand, row, context);
+            auto operand = evaluate_expression(*unary.operand, row, context, aggregates);
             if (!operand.ok()) {
                 return operand.status();
             }
@@ -369,7 +431,7 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
 
             if (binary.op == sql::BinaryExpr::Op::And ||
                 binary.op == sql::BinaryExpr::Op::Or) {
-                auto left = evaluate_truth(*binary.left, row, context);
+                auto left = evaluate_truth(*binary.left, row, context, aggregates);
                 if (!left.ok()) {
                     return left.status();
                 }
@@ -382,7 +444,7 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
                     return Value::make_bool(true);
                 }
 
-                auto right = evaluate_truth(*binary.right, row, context);
+                auto right = evaluate_truth(*binary.right, row, context, aggregates);
                 if (!right.ok()) {
                     return right.status();
                 }
@@ -404,11 +466,11 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
                 return Value::null();
             }
 
-            auto left = evaluate_expression(*binary.left, row, context);
+            auto left = evaluate_expression(*binary.left, row, context, aggregates);
             if (!left.ok()) {
                 return left.status();
             }
-            auto right = evaluate_expression(*binary.right, row, context);
+            auto right = evaluate_expression(*binary.right, row, context, aggregates);
             if (!right.ok()) {
                 return right.status();
             }
@@ -440,7 +502,7 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
 
         case sql::ExprKind::IsNull: {
             const auto& check = static_cast<const sql::IsNullExpr&>(expression);
-            auto operand = evaluate_expression(*check.operand, row, context);
+            auto operand = evaluate_expression(*check.operand, row, context, aggregates);
             if (!operand.ok()) {
                 return operand.status();
             }
@@ -450,7 +512,7 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
 
         case sql::ExprKind::In: {
             const auto& in = static_cast<const sql::InExpr&>(expression);
-            auto operand = evaluate_expression(*in.operand, row, context);
+            auto operand = evaluate_expression(*in.operand, row, context, aggregates);
             if (!operand.ok()) {
                 return operand.status();
             }
@@ -461,7 +523,7 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
             bool found = false;
             bool has_null = false;
             for (const sql::ExprPtr& item : in.values) {
-                auto value = evaluate_expression(*item, row, context);
+                auto value = evaluate_expression(*item, row, context, aggregates);
                 if (!value.ok()) {
                     return value.status();
                 }
@@ -486,15 +548,15 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
 
         case sql::ExprKind::Between: {
             const auto& between = static_cast<const sql::BetweenExpr&>(expression);
-            auto operand = evaluate_expression(*between.operand, row, context);
+            auto operand = evaluate_expression(*between.operand, row, context, aggregates);
             if (!operand.ok()) {
                 return operand.status();
             }
-            auto low = evaluate_expression(*between.low, row, context);
+            auto low = evaluate_expression(*between.low, row, context, aggregates);
             if (!low.ok()) {
                 return low.status();
             }
-            auto high = evaluate_expression(*between.high, row, context);
+            auto high = evaluate_expression(*between.high, row, context, aggregates);
             if (!high.ok()) {
                 return high.status();
             }
@@ -510,9 +572,16 @@ Result<Value> evaluate_expression(const sql::Expr& expression, const Row& row,
             return Value::make_bool(between.negated ? !inside : inside);
         }
 
-        case sql::ExprKind::FunctionCall:
-            return eval_function(static_cast<const sql::FunctionCallExpr&>(expression), row,
-                                 context);
+        case sql::ExprKind::FunctionCall: {
+            const auto& call = static_cast<const sql::FunctionCallExpr&>(expression);
+            if (is_aggregate_name(call.name)) {
+                return Status::error(
+                    StatusCode::InvalidArgument,
+                    std::format("агрегатная функция {} допустима только в SELECT/HAVING",
+                                call.name));
+            }
+            return eval_function(call, row, context, aggregates);
+        }
     }
 
     return Status::error(StatusCode::Internal, "неизвестный вид выражения");
