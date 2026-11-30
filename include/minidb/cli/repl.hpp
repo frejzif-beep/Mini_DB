@@ -66,6 +66,9 @@ private:
     /// Напечатать список таблиц (.tables).
     void print_tables() const;
 
+    /// Напечатать список индексов (.indexes).
+    void print_indexes() const;
+
     /// Напечатать схему одной таблицы или всех (.schema).
     void print_schema(std::string_view table) const;
 

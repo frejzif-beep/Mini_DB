@@ -108,6 +108,22 @@ private:
         const Schema& schema, const std::vector<std::size_t>& targets,
         const std::vector<sql::ExprPtr>& expressions) const;
 
+    /// Проверить уникальные индексы строки (можно игнорировать один RID).
+    [[nodiscard]] Status check_unique_indexes(const TableInfo& table,
+                                              const std::vector<Value>& row,
+                                              const RID* ignore_rid = nullptr);
+
+    /// Добавить строку во все индексы таблицы.
+    [[nodiscard]] Status insert_into_indexes(const TableInfo& table,
+                                             const std::vector<Value>& row, RID rid);
+
+    /// Удалить строку из всех индексов таблицы.
+    [[nodiscard]] Status remove_from_indexes(const TableInfo& table,
+                                             const std::vector<Value>& row, RID rid);
+
+    /// Сохранить в каталоге новые корни индексов после split.
+    [[nodiscard]] Status sync_index_roots(const TableInfo& table);
+
     /// Привести значения строки к типам схемы и проверить ограничения.
     [[nodiscard]] Result<std::vector<Value>> validate_row(const Schema& schema,
                                                           std::vector<Value> values) const;

@@ -188,17 +188,19 @@ void Repl::print_help() const {
                  "  .history           история запросов сессии\n"
                  "  .read <файл>       выполнить SQL-скрипт\n"
                  "  .tables            список таблиц\n"
+                 "  .indexes           список индексов\n"
                  "  .schema [таблица]  DDL таблицы (всех — без аргумента)\n"
                  "  .stats             статистика БД, кэша и последнего запроса\n"
                  "  .explain on|off    показывать план перед SELECT\n"
                  "  .quit | .exit      выход\n\n"
                  "SQL, который уже работает:\n"
                  "  CREATE TABLE ...;  DROP TABLE ...;  DESCRIBE ...;\n"
+                 "  CREATE [UNIQUE] INDEX ... ON t (col);  DROP INDEX ...;\n"
                  "  INSERT INTO ... VALUES (...);\n"
                  "  SELECT ... FROM t [WHERE ...] [ORDER BY ...] [LIMIT ...];\n"
                  "  UPDATE t SET ... [WHERE ...];  DELETE FROM t [WHERE ...];\n"
                  "  SELECT COUNT(*) FROM t;  EXPLAIN SELECT ...;\n"
-                 "GROUP BY, JOIN и индексы появятся на этапах 5–6.\n";
+                 "GROUP BY и JOIN появятся на этапе 6.\n";
 }
 
 /// История запросов сессии.
@@ -236,6 +238,32 @@ void Repl::print_tables() const {
         const std::string rows_text = rows.ok() ? std::to_string(rows.value()) : "?";
         std::cout << std::format("  {}  ·  колонок {}  ·  строк {}\n", table.value()->name,
                                  table.value()->schema.size(), rows_text);
+    }
+}
+
+/// Список индексов каталога.
+void Repl::print_indexes() const {
+    if (!database_) {
+        std::cout << "База не открыта.\n";
+        return;
+    }
+
+    const Catalog& catalog = database_->catalog();
+    std::size_t total = 0;
+    for (const TableInfo& table : catalog.tables()) {
+        total += table.indexes.size();
+    }
+    if (total == 0) {
+        std::cout << "Индексов пока нет.\n";
+        return;
+    }
+
+    std::cout << "Индексы (" << total << "):\n";
+    for (const TableInfo& table : catalog.tables()) {
+        for (const IndexInfo& index : table.indexes) {
+            std::cout << std::format("  {}  ·  {}  ·  {}{}\n", index.name, table.name,
+                                     index.column, index.unique ? "  ·  UNIQUE" : "");
+        }
     }
 }
 
@@ -350,6 +378,10 @@ bool Repl::handle_meta_command(std::string_view command) {
         print_tables();
         return true;
     }
+    if (word == ".indexes") {
+        print_indexes();
+        return true;
+    }
     if (word == ".schema") {
         print_schema(argument);
         return true;
@@ -407,6 +439,8 @@ bool Repl::execute_statement_text(std::string_view statement) {
     switch (parsed_statement.kind()) {
         case sql::StatementKind::CreateTable:
         case sql::StatementKind::DropTable:
+        case sql::StatementKind::CreateIndex:
+        case sql::StatementKind::DropIndex:
         case sql::StatementKind::DescribeTable: {
             auto result = database_->execute_ddl(parsed_statement);
             const double seconds =
