@@ -3,7 +3,7 @@
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
 B+Tree-индексы, транзакции с WAL и восстановлением после сбоя, консольный REPL.
 
-**Этап 4 завершён. Следующий этап — 5 (B+Tree-индексы).**
+**Этап 5 завершён. Следующий этап — 6 (агрегация и JOIN).**
 
 ## Что уже работает
 
@@ -25,18 +25,23 @@ B+Tree-индексы, транзакции с WAL и восстановлени
   `ORDER BY` по нескольким колонкам, `LIMIT/OFFSET`, `DISTINCT`, `UPDATE` и
   `DELETE`, функции `LOWER`, `UPPER`, `LENGTH`, `ABS`.
 - **`Binder` и `EXPLAIN`:** проверка колонок и типов до выполнения, дерево плана
-  (`SeqScan`, `Filter`, `Project`, `Sort`, `Distinct`, `Limit`, `Update`, `Delete`),
-  `.stats` с временем, страницами и попаданиями в кэш, `.explain on|off`.
+  (`SeqScan`, `IndexScan`, `Filter`, `Project`, `Sort`, `Distinct`, `Limit`,
+  `Update`, `Delete`), `.stats` с временем, страницами и попаданиями в кэш,
+  `.explain on|off`.
+- **B+Tree-индексы:** дисковые узлы в страницах, точечный и диапазонный поиск,
+  `CREATE [UNIQUE] INDEX` / `DROP INDEX`, авто-индексы для `PRIMARY KEY` и
+  `UNIQUE`, проверка уникальности, обслуживание индексов при
+  `INSERT`/`UPDATE`/`DELETE`, выбор `IndexScan` в планировщике и `.indexes`.
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
-  `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.stats`,
-  `.explain`, `.quit`; режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 214 unit-тестов на `Status`, `Result`, `Value`,
+  `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.indexes`,
+  `.stats`, `.explain`, `.quit`; режимы `-c` и `-f`.
+- Тестовый микро-фреймворк и 227 unit-тестов на `Status`, `Result`, `Value`,
   `TypeId`, логирование, лексер, парсер, схему, каталог, DDL, страницы,
   DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
-  вычислитель выражений и Database.
+  вычислитель выражений, B+Tree и Database.
 
 DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле.
-Индексы — этап 5, агрегация и `JOIN` — этап 6, транзакции и WAL — этап 7.
+Агрегация и `JOIN` — этап 6, транзакции и WAL — этап 7.
 
 ## Требования
 
@@ -192,6 +197,52 @@ build-mingw\minidb.exe --no-color data\stage4.mdb < tests\sql\stage4_repl_input.
 `.explain on` показывает план перед каждым `SELECT`, `.stats` печатает число
 страниц, размер пула, hit rate, время последнего запроса и его план.
 
+### Скрипт этапа 5: индексы и IndexScan
+
+```bat
+del data\stage5.mdb
+build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_demo.sql
+```
+
+```
+OK  CREATE TABLE orders  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
+OK  INSERT orders  ·  строк вставлено 5  ·  0.001 c
+Project [*]
+└─ Filter ((id = 3))
+   └─ IndexScan orders using idx_orders_id
+OK  EXPLAIN  ·  0.000 c
+...
+OK  CREATE INDEX idx_orders_customer  ·  колонка customer  ·  обычный  ·  0.001 c
+...
+OK  DROP INDEX idx_orders_amount  ·  таблица orders  ·  0.001 c
+```
+
+Индекс `PRIMARY KEY` создаётся автоматически; `EXPLAIN` показывает `IndexScan`,
+пока индекс существует, и возвращается к `SeqScan` после `DROP INDEX`.
+Проверка уникальности демонстрируется отдельным скриптом с ожидаемой ошибкой:
+
+```bat
+del data\stage5_unique.mdb
+build-mingw\minidb.exe --no-color data\stage5_unique.mdb -f tests\sql\stage5_unique.sql
+```
+
+```
+ОШИБКА E-CONST-03: нарушение уникальности индекса "idx_codes_code": значение 200 уже существует
+```
+
+Список индексов в REPL:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage5.mdb < tests\sql\stage5_repl_input.txt
+```
+
+```
+Индексы (3):
+  idx_orders_id  ·  orders  ·  id  ·  UNIQUE
+  idx_orders_customer  ·  orders  ·  customer
+  idx_orders_amount  ·  orders  ·  amount  ·  UNIQUE
+```
+
 ### Одна команда или скрипт
 
 ```bat
@@ -234,6 +285,8 @@ build-mingw\minidb_tests.exe --filter=value
 build-mingw\minidb_tests.exe --filter=storage
 build-mingw\minidb_tests.exe --filter=database
 build-mingw\minidb_tests.exe --filter=database_stage4
+build-mingw\minidb_tests.exe --filter=database_stage5
+build-mingw\minidb_tests.exe --filter=bplus_tree
 build-mingw\minidb_tests.exe --filter=expression_evaluator
 build-mingw\minidb_tests.exe --list
 ```

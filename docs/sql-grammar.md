@@ -1,6 +1,6 @@
 # MiniDB — грамматика поддерживаемого SQL
 
-Документ описывает подмножество SQL, которое MiniDB понимает на этапе 4.
+Документ описывает подмножество SQL, которое MiniDB понимает на этапе 5.
 Запись в форме Бэкуса—Наура упрощена: `*` — ноль или более, `?` — необязательно,
 `|` — альтернатива, `[...]` — группировка.
 
@@ -20,6 +20,8 @@
 ```
 statement      := create_table
                 | drop_table
+                | create_index
+                | drop_index
                 | describe
                 | insert
                 | select
@@ -43,6 +45,10 @@ constraint     := PRIMARY KEY
                 | DEFAULT expression ;
 
 drop_table     := DROP TABLE name ;
+
+create_index   := CREATE [UNIQUE] INDEX name ON name '(' name ')' ;
+
+drop_index     := DROP INDEX name ;
 
 describe       := (DESCRIBE | DESC) name ;
 
@@ -80,6 +86,12 @@ explain        := EXPLAIN statement ;
   `OFFSET`. `LIMIT 0` возвращает пустой результат.
 - `EXPLAIN` принимает любую инструкцию, включая `SELECT`, `UPDATE` и `DELETE`.
 - `UPDATE`/`DELETE` без `WHERE` обрабатывают все строки таблицы.
+- `CREATE INDEX` строит индекс по одной колонке; `CREATE UNIQUE INDEX`
+  дополнительно запрещает повторяющиеся значения. Для `PRIMARY KEY` и `UNIQUE`
+  уникальный индекс создаётся автоматически.
+- `IndexScan` выбирается для предиката `колонка <оп> литерал` (`=`, `<`, `<=`,
+  `>`, `>=`, в том числе с литералом слева и внутри `AND`). `OR`, `IN`,
+  `BETWEEN` и `LIKE` пока идут через `SeqScan`.
 
 ---
 
@@ -229,7 +241,13 @@ UPDATE employees SET active = FALSE;
 DELETE FROM employees WHERE salary < 100000;
 DELETE FROM employees;
 
--- EXPLAIN
+-- Индексы
+CREATE INDEX idx_employees_city ON employees (city);
+CREATE UNIQUE INDEX idx_employees_name ON employees (name);
+DROP INDEX idx_employees_city;
+
+-- EXPLAIN покажет IndexScan, если индекс подходит
+EXPLAIN SELECT name FROM employees WHERE id = 1;
 EXPLAIN SELECT name FROM employees WHERE salary > 100000 ORDER BY salary DESC;
 ```
 
@@ -238,7 +256,6 @@ EXPLAIN SELECT name FROM employees WHERE salary > 100000 ORDER BY salary DESC;
 ## 7. Что пока не поддерживается
 
 - `JOIN`, `GROUP BY`, `HAVING`, `SUM/AVG/MIN/MAX` — этап 6.
-- Индексы `CREATE INDEX`/`DROP INDEX` — этап 5.
 - `BEGIN`/`COMMIT`/`ROLLBACK` — этап 7.
 - Подзапросы (`IN (SELECT ...)`, скалярные), `CAST`, `DATE`/`TIMESTAMP`.
 - `ALTER TABLE`, `VIEW`, `TRIGGER`, хранимые процедуры.

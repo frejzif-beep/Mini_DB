@@ -941,3 +941,166 @@ build-werror-stage4\minidb_tests.exe
 **Этап 5 — B+Tree-индексы:** `CREATE INDEX`/`DROP INDEX`, поиск и диапазонный
 скан, поддержка индексов при `INSERT/UPDATE/DELETE`, уникальные индексы и
 выбор `IndexScan` вместо `SeqScan` для селективных предикатов.
+
+---
+
+## Этап 5 — B+Tree-индексы (2026-11-30) — готово
+
+### Коротко
+
+MiniDB получила **дисковые B+Tree-индексы**. Индекс хранится в обычных страницах
+файла БД, листья связаны в список и отдают диапазон по порядку. `PRIMARY KEY` и
+`UNIQUE` автоматически создают уникальный индекс и проверяют ограничение при
+`INSERT`/`UPDATE`. Пользователь может создавать и удалять индексы через
+`CREATE [UNIQUE] INDEX` и `DROP INDEX`. Планировщик выбирает `IndexScan` для
+предикатов вида `колонка <оп> литерал`, `EXPLAIN` это показывает, а `.indexes`
+выводит список индексов. Индексы переживают перезапуск и освобождают страницы
+при `DROP INDEX`/`DROP TABLE`.
+
+### Что сделано
+
+1. **Каталог индексов.** В `TableInfo` появился список `IndexInfo { name, column,
+   root_page_id, unique }`. Каталог сериализуется в версии 2; старые файлы
+   (версия 1) по-прежнему читаются. Добавлены методы `create_index`,
+   `drop_index`, `set_index_root`, `find_index`, `find_index_by_name`,
+   `index_name_exists`.
+
+2. **B+Tree.** Новые файлы `include/minidb/index/bplus_tree.hpp` и
+   `src/index/bplus_tree.cpp`. Узлы хранятся в страницах `PageType::Index`:
+   заголовок узла (лист/внутренний, число ключей, ссылка на следующий лист),
+   затем записи `ключ + RID` (в листе) или `разделитель + child` (внутри).
+   Реализованы `create`, `find`, `range`, `insert` (split листьев, внутренних
+   узлов и корня), `remove` (удаление пустых листьев, схлопывание корня) и
+   `page_ids` для освобождения страниц.
+
+3. **Кодирование ключей.** Ключ кодируется тегом типа (NULL, INT, BIGINT,
+   DOUBLE, BOOL, VARCHAR) и значением; сравнение идёт через `Value::total_order`.
+   Длина ключа и запись выполняются напрямую в страницу без лишних аллокаций,
+   позиция в листе ищется бинарным поиском.
+
+4. **`TableHeap::get_tuple(RID)`.** Позволяет по `RID` из индекса прочитать
+   актуальную версию строки и перепроверить её условием `WHERE`.
+
+5. **SQL-фронтенд.** Ключевое слово `INDEX`, инструкции `CreateIndexStmt` и
+   `DropIndexStmt`; парсер понимает `CREATE [UNIQUE] INDEX имя ON таблица
+   (колонка)` и `DROP INDEX имя`.
+
+6. **Авто-индексы и уникальность.** При `CREATE TABLE` для `PRIMARY KEY` и
+   `UNIQUE` создаётся уникальный индекс `idx_<table>_<column>`. `INSERT`
+   проверяет уникальность (включая дубликаты внутри одного `VALUES`-батча),
+   `UPDATE` удаляет старые и вставляет новые индексные записи, `DELETE`
+   убирает записи из всех индексов таблицы.
+
+7. **DDL и освобождение страниц.** `CREATE INDEX` строит индекс по уже
+   существующим строкам; `DROP INDEX` и `DROP TABLE` возвращают страницы
+   индексов в free list.
+
+8. **IndexScan и EXPLAIN.** Для простого предиката `колонка <оп> литерал`
+   (`=`, `<`, `<=`, `>`, `>=`, включая перевёрнутый порядок и `AND`) выбирается
+   `IndexScan`; найденные строки всё равно проверяются полным `WHERE`.
+   `EXPLAIN` печатает `IndexScan <table> using <index>`, а без подходящего
+   индекса — `SeqScan`.
+
+9. **REPL.** Новая команда `.indexes` выводит имя, таблицу, колонку и признак
+   `UNIQUE`. `CREATE INDEX`/`DROP INDEX` обрабатываются как DDL, справка
+   обновлена.
+
+10. **Тесты и демо.** Добавлено 13 тестов: 6 для B+Tree (вставка/поиск,
+    диапазон, уникальность, 10 000 ключей, удаление, строковые ключи) и 7
+    сквозных (PK-индекс, уникальность PK, create/drop, отказ при дубликатах,
+    обслуживание при UPDATE/DELETE, диапазонный IndexScan, персистентность).
+    Всего — **227 тестов**, зелёные в Debug и в Release с `-DMINIDB_WERROR=ON`.
+    Демо: `tests/sql/stage5_demo.sql`, `stage5_reopen.sql`,
+    `stage5_repl_input.txt` и `stage5_unique.sql` (ожидаемое нарушение
+    уникальности).
+
+### Новые и изменённые файлы
+
+| Файл | Что делает |
+|------|------------|
+| `include/minidb/index/bplus_tree.hpp`, `src/index/bplus_tree.cpp` | дисковый B+Tree: поиск, диапазон, вставка, удаление |
+| `include/minidb/catalog/catalog.hpp`, `src/catalog/catalog.cpp` | `IndexInfo`, индексы в `TableInfo`, сериализация v2 (изменены) |
+| `include/minidb/storage/table_heap.hpp`, `src/storage/table_heap.cpp` | `get_tuple(RID)` (изменены) |
+| `include/minidb/sql/token.hpp`, `src/sql/token.cpp`, `src/sql/lexer.cpp` | `INDEX` (изменены) |
+| `include/minidb/sql/ast.hpp` | `CreateIndexStmt`, `DropIndexStmt`, виды инструкций (изменён) |
+| `include/minidb/sql/parser.hpp`, `src/sql/parser.cpp` | разбор `CREATE [UNIQUE] INDEX`, `DROP INDEX` (изменены) |
+| `include/minidb/exec/database.hpp`, `src/exec/database.cpp` | авто-индексы, уникальность, обслуживание индексов, IndexScan, EXPLAIN (изменены) |
+| `src/exec/ddl_executor.cpp` | новые виды DDL в `switch` (изменён) |
+| `include/minidb/cli/repl.hpp`, `src/cli/repl.cpp` | `.indexes`, DDL-индексы, справка (изменены) |
+| `tests/unit/test_bplus_tree.cpp` | 6 тестов B+Tree |
+| `tests/unit/test_database_stage5.cpp` | 7 сквозных тестов индексов |
+| `tests/sql/stage5_demo.sql` | демонстрация индексов и IndexScan |
+| `tests/sql/stage5_reopen.sql` | проверка индексов после перезапуска |
+| `tests/sql/stage5_repl_input.txt` | сессия `.indexes`/`.stats` |
+| `tests/sql/stage5_unique.sql` | ожидаемое нарушение уникальности |
+| `PLAN.md`, `CHANGELOG.md`, `README.md`, `docs/*` | документация этапа 5 |
+
+### Как проверить
+
+```bat
+scripts\test.bat
+```
+
+Ожидаемо: `Итого: 227 пройдено, 0 провалено`, затем `Все тесты пройдены.`
+
+Демонстрация индексов:
+
+```bat
+del data\stage5.mdb
+build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_demo.sql
+build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_reopen.sql
+build-mingw\minidb.exe --no-color data\stage5.mdb < tests\sql\stage5_repl_input.txt
+del data\stage5_unique.mdb
+build-mingw\minidb.exe --no-color data\stage5_unique.mdb -f tests\sql\stage5_unique.sql
+```
+
+`EXPLAIN` печатает, например:
+
+```
+Project [*]
+└─ Filter ((id = 3))
+   └─ IndexScan orders using idx_orders_id
+```
+
+Строгая сборка:
+
+```bat
+cmake -S . -B build-werror-stage5 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage5 -j
+build-werror-stage5\minidb_tests.exe
+```
+
+Ожидаемо: сборка без предупреждений и `227 пройдено, 0 провалено`.
+
+### Решения и почему так
+
+- **Узлы в обычных страницах.** Не нужен отдельный формат файла: индекс живёт
+  в тех же страницах 4096 Б, что и данные, и проходит через буферный пул,
+  CRC32 и free list.
+- **Листья связаны в список.** Диапазонный скан идёт по листьям слева направо,
+  не поднимаясь каждый раз к корню.
+- **Упрощённое удаление.** Пустые листья удаляются, корень схлопывается, но
+  полноценное слияние/перераспределение узлов не делается: для учебного объёма
+  данных дерево остаётся корректным, а реализация проще и надёжнее.
+- **IndexScan всегда перепроверяет `WHERE`.** Индекс отдаёт кандидатов, полный
+  предикат применяется к прочитанной строке — это защищает от устаревших
+  записей и упрощает семантику.
+- **Уникальность проверяется дважды.** B+Tree возвращает
+  `UniqueConstraintViolation`, а `Database` дополнительно проверяет батч через
+  `unordered_set`: так дубликаты внутри одного `INSERT` ловятся до записи.
+- **Каталог версии 2.** Старые файлы читаются без миграции: отсутствие списка
+  индексов трактуется как пустой список.
+
+### Ограничения этапа
+
+- Планировщик использует индекс только для простого предиката
+  `колонка <оп> литерал` (включая `AND`); `OR`, `IN`, `BETWEEN`, `LIKE` и
+  предикаты на выражении пока идут через seq scan.
+- Нет `GROUP BY`, `HAVING`, `JOIN`, `SUM/AVG/MIN/MAX` (этап 6).
+- Нет транзакций и WAL: индексы обновляются вместе с heap без отката (этап 7).
+- Rebalance при удалении упрощён (см. решения).
+
+### Что дальше
+
+**Этап 6 — агрегация и JOIN:** `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, `HAVING`,
+`INNER JOIN` (nested loop и hash), `LEFT JOIN` и алиасы таблиц.

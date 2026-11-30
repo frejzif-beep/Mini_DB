@@ -1,10 +1,10 @@
-# Ручная проверка и демо (этап 4)
+# Ручная проверка и демо (этап 5)
 
-Этап 4 — это **полноценный DML-исполнитель**. MiniDB умеет выбирать нужные
-строки (`WHERE` со всей SQL-логикой), сортировать (`ORDER BY`), брать срез
-(`LIMIT/OFFSET`), убирать дубликаты (`DISTINCT`), а также менять (`UPDATE`)
-и удалять (`DELETE`) данные. План запроса показывает `EXPLAIN`, статистику —
-`.stats`. Все изменения сохраняются в файле `*.mdb`.
+Этап 5 — это **B+Tree-индексы**. MiniDB хранит индекс в обычных страницах файла,
+умеет точечный и диапазонный поиск, автоматически создаёт уникальный индекс для
+`PRIMARY KEY` и `UNIQUE`, поддерживает индексы при `INSERT`/`UPDATE`/`DELETE`
+и выбирает `IndexScan` вместо `SeqScan` для подходящего предиката. Индексы
+видны в `EXPLAIN` и `.indexes` и переживают перезапуск процесса.
 
 Ниже — команды и реальные ожидаемые выводы (Windows 11, GCC 15.2.0, CMake 4.3.1).
 
@@ -35,166 +35,162 @@ MiniDB 0.1.0 (Debug, GCC 15.2.0, C++20)
 
 ---
 
-## 2. DML на реальном файле: WHERE, ORDER BY, UPDATE, DELETE
+## 2. Индексы на реальном файле: IndexScan и CREATE/DROP INDEX
 
 ```bat
-del data\stage4.mdb
-build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_demo.sql
+del data\stage5.mdb
+build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_demo.sql
 ```
 
 ```
-OK  CREATE TABLE employees  ·  колонок 5  ·  таблица добавлена в каталог  ·  0.002 c
-OK  INSERT employees  ·  строк вставлено 5  ·  0.000 c
-+-------+--------+
-| name  | salary |
-+-------+--------+
-| Анна  | 120000 |
-| Вера  | 150000 |
-| Дарья | 110000 |
-+-------+--------+
-OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-...
-OK  UPDATE employees  ·  строк обновлено 1  ·  0.000 c
-OK  UPDATE employees  ·  строк обновлено 5  ·  0.000 c
-OK  DELETE employees  ·  строк удалено 1  ·  0.000 c
-+----+-------+--------+
-| id | name  | salary |
-+----+-------+--------+
-|  1 | Анна  | 130000 |
-|  3 | Вера  | 150000 |
-|  4 | Глеб  | NULL   |
-|  5 | Дарья | 110000 |
-+----+-------+--------+
-OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-Limit 2 Offset 0
-└─ Sort (salary DESC)
-   └─ Project [name]
-      └─ Filter ((salary > 100000))
-         └─ SeqScan employees
+OK  CREATE TABLE orders  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
+OK  INSERT orders  ·  строк вставлено 5  ·  0.001 c
+Project [*]
+└─ Filter ((id = 3))
+   └─ IndexScan orders using idx_orders_id
+OK  EXPLAIN  ·  0.000 c
++----+----------+--------+
+| id | customer | amount |
++----+----------+--------+
+|  3 | Вера     |    150 |
++----+----------+--------+
+OK  SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1  ·  0.000 c
+OK  CREATE INDEX idx_orders_customer  ·  колонка customer  ·  обычный  ·  0.001 c
+Project [id]
+└─ Filter ((customer = 'Анна'))
+   └─ IndexScan orders using idx_orders_customer
+OK  EXPLAIN  ·  0.000 c
++----+
+| id |
++----+
+|  1 |
+|  4 |
++----+
+OK  SELECT  ·  строк: 2  ·  IndexScan orders using idx_orders_customer  ·  страниц: 2  ·  0.000 c
+OK  CREATE INDEX idx_orders_amount  ·  колонка amount  ·  уникальный  ·  0.001 c
+Project [id]
+└─ Filter ((amount > 100))
+   └─ IndexScan orders using idx_orders_amount
+OK  EXPLAIN  ·  0.000 c
++----+
+| id |
++----+
+|  1 |
+|  3 |
+|  4 |
++----+
+OK  SELECT  ·  строк: 3  ·  IndexScan orders using idx_orders_amount  ·  страниц: 3  ·  0.000 c
+OK  DROP INDEX idx_orders_amount  ·  таблица orders  ·  0.001 c
+OK  DROP INDEX idx_orders_customer  ·  таблица orders  ·  0.001 c
+Project [id]
+└─ Filter ((customer = 'Анна'))
+   └─ SeqScan orders
 OK  EXPLAIN  ·  0.000 c
 +----------+
 | COUNT(*) |
 +----------+
-|        4 |
+|        5 |
 +----------+
 OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ```
 
-**Что сказать:** «`WHERE` оставил только нужные строки, `ORDER BY ... LIMIT`
-взял три самых высоких зарплаты, `DISTINCT` убрал повторяющиеся города,
-`LIKE` нашёл имена на «а», `IN` и `BETWEEN` отработали диапазоны. `UPDATE`
-поднял зарплату Анне, а второй `UPDATE` без `WHERE` деактивировал всех.
-`DELETE` удалил Бориса с зарплатой ниже 100000. `EXPLAIN` показывает план:
-`Limit → Sort → Project → Filter → SeqScan`».
+**Что сказать:** «`PRIMARY KEY` сразу создал уникальный индекс `idx_orders_id`.
+`EXPLAIN` показывает `IndexScan` для точечного условия `id = 3`. Затем мы
+создали обычный индекс по `customer` и уникальный по `amount`: поиск
+`customer = 'Анна'` и диапазон `amount > 100` тоже идут через индекс. После
+`DROP INDEX` планировщик честно возвращается к `SeqScan`».
 
 ---
 
-## 3. Главное: изменения переживают перезапуск
+## 3. Главное: индекс переживает перезапуск
 
 Процесс уже завершился. Запускаем **новый** процесс на том же файле:
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_reopen.sql
+build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_reopen.sql
 ```
 
 ```
-+----+-------+--------+
-| id | name  | salary |
-+----+-------+--------+
-|  1 | Анна  | 130000 |
-|  3 | Вера  | 150000 |
-|  4 | Глеб  | NULL   |
-|  5 | Дарья | 110000 |
-+----+-------+--------+
-OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+Project [*]
+└─ Filter ((id = 3))
+   └─ IndexScan orders using idx_orders_id
+OK  EXPLAIN  ·  0.000 c
++----+----------+--------+
+| id | customer | amount |
++----+----------+--------+
+|  3 | Вера     |    150 |
++----+----------+--------+
+OK  SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1  ·  0.000 c
 +----------+
 | COUNT(*) |
 +----------+
-|        4 |
+|        5 |
 +----------+
 OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ```
 
-**Что сказать:** «Это новый процесс. Он прочитал каталог из системных страниц,
-нашёл страницы таблицы и увидел уже изменённые и удалённые строки. Данные
-не потерялись».
+**Что сказать:** «Это новый процесс. Он прочитал каталог версии 2, нашёл
+`root_page_id` индекса `PRIMARY KEY` и снова использует `IndexScan`.
+Корень индекса и его страницы сохранены в файле».
 
 ---
 
-## 4. План и статистика в REPL
+## 4. Список индексов и статистика в REPL
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage4.mdb < tests\sql\stage4_repl_input.txt
+build-mingw\minidb.exe --no-color data\stage5.mdb < tests\sql\stage5_repl_input.txt
 ```
 
 ```
-Показ плана: включён
-Sort (salary DESC)
-└─ Project [name, salary]
-   └─ Filter ((salary >= 100000))
-      └─ SeqScan employees
-+-------+--------+
-| name  | salary |
-+-------+--------+
-| Вера  | 150000 |
-| Анна  | 130000 |
-| Дарья | 110000 |
-+-------+--------+
-OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.001 c
-БД:               data\stage4.mdb  (3 страниц)
-Буферный пул:     16384 стр., в кэше 2, грязных 0, hit rate 33.3%
-Последний запрос: 0.000 c, страниц 1, строк 3
-План:             SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1
-Sort (city ASC)
-└─ Distinct
-   └─ Project [city]
-      └─ SeqScan employees
-+--------+
-| city   |
-+--------+
-| Казань |
-| Москва |
-| Омск   |
-+--------+
-OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-Показ плана: выключен
+Индексы (3):
+  idx_orders_id  ·  orders  ·  id  ·  UNIQUE
+  idx_orders_customer  ·  orders  ·  customer
+  idx_orders_amount  ·  orders  ·  amount  ·  UNIQUE
+Project [*]
+└─ Filter ((id = 3))
+   └─ IndexScan orders using idx_orders_id
+OK  EXPLAIN  ·  0.000 c
++----+----------+--------+
+| id | customer | amount |
++----+----------+--------+
+|  3 | Вера     |    150 |
++----+----------+--------+
+OK  SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1  ·  0.000 c
+БД:               data\stage5.mdb  (6 страниц)
+Буферный пул:     16384 стр., в кэше 3, грязных 0, hit rate 40.0%
+Последний запрос: 0.000 c, страниц 1, строк 1
+План:             SELECT  ·  строк: 1  ·  IndexScan orders using idx_orders_id  ·  страниц: 1
 ```
 
-**Что сказать:** «`.explain on` включает показ плана перед каждым `SELECT`.
-`.stats` печатает число страниц, размер пула, hit rate, время последнего
-запроса и его план. `.explain off` выключает автопоказ».
+**Что сказать:** «`.indexes` печатает имя, таблицу, колонку и признак `UNIQUE`.
+`.stats` показывает, что точечный запрос прочитал одну страницу, а план
+подтверждает `IndexScan`».
 
 ---
 
-## 5. Каталог: `.tables` и `.schema`
+## 5. Уникальность: ожидаемая ошибка
 
 ```bat
-build-mingw\minidb.exe --no-color data\stage4.mdb
+del data\stage5_unique.mdb
+build-mingw\minidb.exe --no-color data\stage5_unique.mdb -f tests\sql\stage5_unique.sql
 ```
 
 ```
-MiniDB 0.1.0 · storage engine · Debug
-БД: data\stage4.mdb · страниц: 3 · буферный пул: 16384 стр.
-Подсказка: .help — команды, .quit — выход
-
-minidb> .tables
-Таблицы (1):
-  employees  ·  колонок 5  ·  строк 4
-
-minidb> .schema employees
-CREATE TABLE employees (
-    id      INT          PRIMARY KEY,
-    name    VARCHAR(50)  NOT NULL,
-    city    VARCHAR(50),
-    salary  INT,
-    active  BOOL         DEFAULT TRUE
-);
-
-minidb> .quit
+OK  CREATE TABLE codes  ·  колонок 2  ·  таблица добавлена в каталог  ·  0.002 c
+OK  INSERT codes  ·  строк вставлено 3  ·  0.000 c
+OK  CREATE INDEX idx_codes_code  ·  колонка code  ·  уникальный  ·  0.002 c
++----+------+
+| id | code |
++----+------+
+|  2 |  200 |
++----+------+
+OK  SELECT  ·  строк: 1  ·  IndexScan codes using idx_codes_code  ·  страниц: 1  ·  0.000 c
+ОШИБКА E-CONST-03: нарушение уникальности индекса "idx_codes_code": значение 200 уже существует
 ```
 
-**Что сказать:** «`.tables` показывает число колонок и живых строк,
-`.schema` печатает DDL. Схема загружена из файла, а не введена заново».
+**Что сказать:** «Последняя вставка специально повторяет значение 200.
+Уникальный индекс её отклоняет с понятной ошибкой `E-CONST-03`, строка в
+таблицу не попадает».
 
 ---
 
@@ -221,13 +217,14 @@ build-mingw\minidb_tests.exe
 
 ```
 ...
-Итого: 214 пройдено, 0 провалено (3235 ms)
+Итого: 227 пройдено, 0 провалено (3511 ms)
 ```
 
-**Что сказать:** «214 тестов: 174 с этапов 0–3 и 40 новых. Новые проверяют
-парсер DML, вычислитель выражений, `Binder` и сквозные сценарии Database:
-`WHERE`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `UPDATE`, `DELETE`, `EXPLAIN`,
-`.stats` и переиспользование страниц».
+**Что сказать:** «227 тестов: 214 с этапов 0–4 и 13 новых. Новые проверяют
+B+Tree (вставка, поиск, диапазон, удаление, 10 000 ключей, строковые ключи)
+и сквозные сценарии индексов: авто-индекс `PRIMARY KEY`, уникальность,
+`CREATE/DROP INDEX`, обслуживание при `UPDATE`/`DELETE`, диапазонный
+`IndexScan` и перезапуск».
 
 ---
 
@@ -239,20 +236,19 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 
 ```
 [ RUN      ] storage_stress.insert_100k_and_reopen
-[       OK ] storage_stress.insert_100k_and_reopen (2372 ms)
-Итого: 1 пройдено, 0 провалено, 213 пропущено (2372 ms)
+[       OK ] storage_stress.insert_100k_and_reopen (2632 ms)
+Итого: 1 пройдено, 0 провалено, 226 пропущено (2632 ms)
 ```
 
 Тест вставляет 100 000 строк, закрывает файл, открывает его снова и проверяет
-`COUNT(*) = 100000`. В Release-сборке это занимает около 0.23 секунды.
+`COUNT(*) = 100000`. В Release-сборке это занимает около 2.6 секунды (в Debug
+дольше из-за обслуживания индекса `PRIMARY KEY`).
 
-Дополнительно можно показать тесты этапа 4:
+Дополнительно можно показать тесты этапа 5:
 
 ```bat
-build-mingw\minidb_tests.exe --filter=database_stage4
-build-mingw\minidb_tests.exe --filter=expression_evaluator
-build-mingw\minidb_tests.exe --filter=binder
-build-mingw\minidb_tests.exe --filter=parser_stage4
+build-mingw\minidb_tests.exe --filter=bplus_tree
+build-mingw\minidb_tests.exe --filter=database_stage5
 ```
 
 ---
@@ -260,12 +256,12 @@ build-mingw\minidb_tests.exe --filter=parser_stage4
 ## 8. Строгая Release-сборка
 
 ```bat
-cmake -S . -B build-werror-stage4 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
-cmake --build build-werror-stage4 -j
-build-werror-stage4\minidb_tests.exe
+cmake -S . -B build-werror-stage5 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage5 -j
+build-werror-stage5\minidb_tests.exe
 ```
 
-Ожидаемо: сборка без предупреждений и `214 пройдено, 0 провалено`.
+Ожидаемо: сборка без предупреждений и `227 пройдено, 0 провалено`.
 
 **Что сказать:** «Флаг `MINIDB_WERROR=ON` превращает любое предупреждение
 компилятора в ошибку. Release-сборка проходит — код чистый».
@@ -275,15 +271,17 @@ build-werror-stage4\minidb_tests.exe
 ## 9. Порядок демонстрации на 3 минуты
 
 1. `--version` — 5 секунд: программа собирается и запускается.
-2. `-f tests\sql\stage4_demo.sql` — 50 секунд: `WHERE`, `ORDER BY`, `LIMIT`,
-   `DISTINCT`, `LIKE`, `IN`, `BETWEEN`, `UPDATE`, `DELETE`, `EXPLAIN`.
-3. `-f tests\sql\stage4_reopen.sql` — 20 секунд: **новый процесс** видит
-   изменения и удаления.
-4. `data\stage4.mdb < tests\sql\stage4_repl_input.txt` — 25 секунд:
-   `.explain on`, `.stats`, `.explain off`.
-5. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
-6. `scripts\test.bat` — 30 секунд: 214 тестов, все зелёные.
-7. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/storage-format.md` —
+2. `-f tests\sql\stage5_demo.sql` — 50 секунд: авто-индекс `PRIMARY KEY`,
+   `CREATE INDEX`, `CREATE UNIQUE INDEX`, `IndexScan`, `DROP INDEX`, `SeqScan`.
+3. `-f tests\sql\stage5_reopen.sql` — 20 секунд: **новый процесс** использует
+   сохранённый индекс.
+4. `data\stage5.mdb < tests\sql\stage5_repl_input.txt` — 25 секунд:
+   `.indexes`, `EXPLAIN`, `.stats`.
+5. `-f tests\sql\stage5_unique.sql` — 15 секунд: ожидаемое нарушение
+   уникальности `E-CONST-03`.
+6. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
+7. `scripts\test.bat` — 30 секунд: 227 тестов, все зелёные.
+8. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/storage-format.md` —
    30 секунд.
 
 Итого около 2–3 минут без спешки.
@@ -293,8 +291,11 @@ build-werror-stage4\minidb_tests.exe
 ## 10. Чего сейчас нет (чтобы не обещать лишнего)
 
 - Нет `JOIN`, `GROUP BY`, `HAVING`, `SUM/AVG/MIN/MAX` — это этап 6.
-- Нет индексов: любой `SELECT` — полное сканирование (этап 5).
+- Планировщик использует индекс только для простого предиката
+  `колонка <оп> литерал` (включая `AND`); `OR`, `IN`, `BETWEEN` и `LIKE`
+  пока идут через `SeqScan`.
 - Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill` —
-  этап 7. При штатном закрытии данные сохраняются.
-- Внешняя сортировка не реализована: большие результаты сортируются в памяти.
+  этап 7. При штатном закрытии данные и индексы сохраняются.
+- Rebalance B+Tree при удалении упрощён: пустые листья удаляются, корень
+  схлопывается; полноценное слияние узлов оставлено как развитие.
 - Подзапросы, `CAST` и `DATE/TIMESTAMP` пока не поддерживаются.
