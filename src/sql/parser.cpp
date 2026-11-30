@@ -639,6 +639,39 @@ Result<StatementPtr> Parser::parse_select() {
         if (check(TokenType::Identifier)) {
             statement->from_alias = advance().text;
         }
+
+        while (check(TokenType::Join) || check(TokenType::Inner) || check(TokenType::Left)) {
+            JoinClause join;
+            join.pos = peek().pos;
+            if (match(TokenType::Left)) {
+                join.left = true;
+                match(TokenType::Outer);
+            } else {
+                match(TokenType::Inner);
+            }
+            auto join_token = expect(TokenType::Join, "JOIN после INNER/LEFT");
+            if (!join_token.ok()) {
+                return join_token.status();
+            }
+            auto joined_table = expect(TokenType::Identifier, "имя таблицы после JOIN");
+            if (!joined_table.ok()) {
+                return joined_table.status();
+            }
+            join.table = joined_table.value()->text;
+            if (check(TokenType::Identifier)) {
+                join.alias = advance().text;
+            }
+            auto on_token = expect(TokenType::On, "ON после JOIN table");
+            if (!on_token.ok()) {
+                return on_token.status();
+            }
+            auto on = parse_expression();
+            if (!on.ok()) {
+                return on.status();
+            }
+            join.on = std::move(on).value();
+            statement->joins.push_back(std::move(join));
+        }
     }
 
     if (match(TokenType::Where)) {
@@ -647,6 +680,31 @@ Result<StatementPtr> Parser::parse_select() {
             return where.status();
         }
         statement->where = std::move(where).value();
+    }
+
+    if (match(TokenType::Group)) {
+        auto by = expect(TokenType::By, "BY после GROUP");
+        if (!by.ok()) {
+            return by.status();
+        }
+        while (true) {
+            auto expression = parse_expression();
+            if (!expression.ok()) {
+                return expression.status();
+            }
+            statement->group_by.push_back(std::move(expression).value());
+            if (!match(TokenType::Comma)) {
+                break;
+            }
+        }
+    }
+
+    if (match(TokenType::Having)) {
+        auto having = parse_expression();
+        if (!having.ok()) {
+            return having.status();
+        }
+        statement->having = std::move(having).value();
     }
 
     const Status tail = parse_select_tail(*statement);

@@ -194,6 +194,15 @@ struct FunctionCallExpr final : Expr {
     bool star = false;  ///< true для COUNT(*)
 };
 
+/// Присоединение таблицы в FROM: `[INNER|LEFT [OUTER]] JOIN table [alias] ON expr`.
+struct JoinClause {
+    std::string table;
+    std::string alias;
+    bool left = false;
+    ExprPtr on;
+    Position pos;
+};
+
 /// Элемент списка SELECT: `*`, выражение и необязательный псевдоним.
 struct SelectItem {
     bool star = false;
@@ -308,7 +317,8 @@ struct InsertStmt final : Statement {
     std::vector<std::vector<ExprPtr>> rows;        ///< значения строк
 };
 
-/// `SELECT ... [FROM ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
+/// `SELECT ... [FROM ...] [WHERE ...] [GROUP BY ...] [HAVING ...]`
+/// `[ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
 struct SelectStmt final : Statement {
     /// Вид инструкции.
     [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Select; }
@@ -318,7 +328,10 @@ struct SelectStmt final : Statement {
     bool has_from = false;
     std::string from_table;
     std::string from_alias;
+    std::vector<JoinClause> joins;
     ExprPtr where;
+    std::vector<ExprPtr> group_by;
+    ExprPtr having;
     std::vector<OrderByItem> order_by;
     bool has_limit = false;
     std::int64_t limit = 0;
