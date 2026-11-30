@@ -226,6 +226,8 @@ struct ColumnDef {
 enum class StatementKind : std::uint8_t {
     CreateTable,
     DropTable,
+    CreateIndex,
+    DropIndex,
     DescribeTable,
     Insert,
     Select,
@@ -263,6 +265,27 @@ struct DropTableStmt final : Statement {
     [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::DropTable; }
 
     std::string table;
+};
+
+/// `CREATE [UNIQUE] INDEX name ON table (column)`.
+struct CreateIndexStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override {
+        return StatementKind::CreateIndex;
+    }
+
+    std::string index_name;
+    std::string table;
+    std::string column;
+    bool unique = false;
+};
+
+/// `DROP INDEX name`.
+struct DropIndexStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::DropIndex; }
+
+    std::string index_name;
 };
 
 /// `DESCRIBE name` / `DESC name`.

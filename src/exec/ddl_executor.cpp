@@ -104,6 +104,8 @@ Result<DdlResult> execute_ddl(Catalog& catalog, const sql::Statement& statement)
                              info.schema.to_sql(info.name)};
         }
 
+        case sql::StatementKind::CreateIndex:
+        case sql::StatementKind::DropIndex:
         case sql::StatementKind::Insert:
         case sql::StatementKind::Select:
         case sql::StatementKind::Update:

@@ -41,6 +41,12 @@ private:
     /// Разобрать DROP TABLE.
     [[nodiscard]] Result<StatementPtr> parse_drop_table();
 
+    /// Разобрать CREATE [UNIQUE] INDEX (INDEX уже прочитан).
+    [[nodiscard]] Result<StatementPtr> parse_create_index(bool unique);
+
+    /// Разобрать DROP INDEX (INDEX уже прочитан).
+    [[nodiscard]] Result<StatementPtr> parse_drop_index();
+
     /// Разобрать DESCRIBE / DESC.
     [[nodiscard]] Result<StatementPtr> parse_describe();
 

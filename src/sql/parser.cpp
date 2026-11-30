@@ -72,6 +72,18 @@ Result<StatementPtr> Parser::parse_statement() {
     }
 
     if (match(TokenType::Create)) {
+        const bool unique = match(TokenType::Unique);
+        if (match(TokenType::Index)) {
+            auto result = parse_create_index(unique);
+            if (!result.ok()) {
+                return result.status();
+            }
+            result.value()->pos = first.pos;
+            return result;
+        }
+        if (unique) {
+            return error_at(peek(), "после UNIQUE ожидалось INDEX");
+        }
         auto result = parse_create_table();
         if (!result.ok()) {
             return result.status();
@@ -80,7 +92,7 @@ Result<StatementPtr> Parser::parse_statement() {
         return result;
     }
     if (match(TokenType::Drop)) {
-        auto result = parse_drop_table();
+        auto result = match(TokenType::Index) ? parse_drop_index() : parse_drop_table();
         if (!result.ok()) {
             return result.status();
         }
@@ -258,6 +270,61 @@ Result<StatementPtr> Parser::parse_drop_table() {
 
     auto statement = std::make_unique<DropTableStmt>();
     statement->table = name_token.value()->text;
+    return StatementPtr(std::move(statement));
+}
+
+/// Разобрать CREATE [UNIQUE] INDEX (INDEX уже прочитан).
+Result<StatementPtr> Parser::parse_create_index(bool unique) {
+    auto name_token = expect(TokenType::Identifier, "имя индекса после INDEX");
+    if (!name_token.ok()) {
+        return name_token.status();
+    }
+    auto on_token = expect(TokenType::On, "ON после имени индекса");
+    if (!on_token.ok()) {
+        return on_token.status();
+    }
+    auto table_token = expect(TokenType::Identifier, "имя таблицы после ON");
+    if (!table_token.ok()) {
+        return table_token.status();
+    }
+    auto open = expect(TokenType::LParen, "'(' перед колонкой индекса");
+    if (!open.ok()) {
+        return open.status();
+    }
+    auto column_token = expect(TokenType::Identifier, "имя колонки индекса");
+    if (!column_token.ok()) {
+        return column_token.status();
+    }
+    auto close = expect(TokenType::RParen, "')' после колонки индекса");
+    if (!close.ok()) {
+        return close.status();
+    }
+    auto semicolon = expect(TokenType::Semicolon, "';' в конце запроса");
+    if (!semicolon.ok()) {
+        return semicolon.status();
+    }
+
+    auto statement = std::make_unique<CreateIndexStmt>();
+    statement->index_name = name_token.value()->text;
+    statement->table = table_token.value()->text;
+    statement->column = column_token.value()->text;
+    statement->unique = unique;
+    return StatementPtr(std::move(statement));
+}
+
+/// Разобрать DROP INDEX (INDEX уже прочитан).
+Result<StatementPtr> Parser::parse_drop_index() {
+    auto name_token = expect(TokenType::Identifier, "имя индекса после DROP INDEX");
+    if (!name_token.ok()) {
+        return name_token.status();
+    }
+    auto semicolon = expect(TokenType::Semicolon, "';' в конце запроса");
+    if (!semicolon.ok()) {
+        return semicolon.status();
+    }
+
+    auto statement = std::make_unique<DropIndexStmt>();
+    statement->index_name = name_token.value()->text;
     return StatementPtr(std::move(statement));
 }
 

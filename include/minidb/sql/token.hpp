@@ -81,6 +81,7 @@ enum class TokenType : std::uint8_t {
     Drop,
     Describe,
     DescKeyword,
+    Index,
     Show,
 
     // Типы данных
