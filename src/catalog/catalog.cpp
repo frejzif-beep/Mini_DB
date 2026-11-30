@@ -21,8 +21,8 @@ namespace {
 /// Магия сериализованного каталога ("MDBC").
 constexpr std::uint32_t kCatalogMagic = 0x4D444243u;
 
-/// Версия формата каталога.
-constexpr std::uint32_t kCatalogVersion = 1;
+/// Версия формата каталога: 2 добавила список индексов таблицы.
+constexpr std::uint32_t kCatalogVersion = 2;
 
 /// Флаги колонки в сериализованном виде.
 constexpr std::uint8_t kFlagNotNull = 0x01;
@@ -143,7 +143,7 @@ Status Catalog::create_table(std::string name, Schema schema) {
         return validation;
     }
 
-    tables_.push_back(TableInfo{trimmed, std::move(schema)});
+    tables_.push_back(TableInfo{trimmed, std::move(schema), kInvalidPageId, {}});
     return Status::success();
 }
 
@@ -213,6 +213,113 @@ Status Catalog::set_first_page_id(std::string_view name, std::uint32_t page_id) 
     return Status::success();
 }
 
+/// Добавить индекс таблицы.
+Status Catalog::create_index(std::string_view table, IndexInfo index) {
+    const auto table_index = find_index(table);
+    if (!table_index.has_value()) {
+        return Status::error(StatusCode::TableNotFound,
+                             std::format("таблица \"{}\" не найдена", table));
+    }
+    if (index.name.empty() || index.column.empty()) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "имя индекса и колонка не могут быть пустыми");
+    }
+    if (index.root_page_id == kInvalidPageId) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "у индекса нет корневой страницы");
+    }
+    if (index_name_exists(index.name)) {
+        return Status::error(StatusCode::IndexAlreadyExists,
+                             std::format("индекс \"{}\" уже существует", index.name));
+    }
+    if (tables_[*table_index].schema.index_of(index.column).has_value() == false) {
+        return Status::error(StatusCode::ColumnNotFound,
+                             std::format("колонка \"{}\" не найдена", index.column));
+    }
+
+    tables_[*table_index].indexes.push_back(std::move(index));
+    return Status::success();
+}
+
+/// Удалить индекс таблицы.
+Status Catalog::drop_index(std::string_view table, std::string_view index_name) {
+    const auto table_index = find_index(table);
+    if (!table_index.has_value()) {
+        return Status::error(StatusCode::TableNotFound,
+                             std::format("таблица \"{}\" не найдена", table));
+    }
+    std::vector<IndexInfo>& indexes = tables_[*table_index].indexes;
+    const auto found = std::find_if(indexes.begin(), indexes.end(),
+                                    [&](const IndexInfo& index) {
+                                        return iequals(index.name, index_name);
+                                    });
+    if (found == indexes.end()) {
+        return Status::error(StatusCode::IndexNotFound,
+                             std::format("индекс \"{}\" не найден", index_name));
+    }
+    indexes.erase(found);
+    return Status::success();
+}
+
+/// Обновить корень индекса.
+Status Catalog::set_index_root(std::string_view table, std::string_view index_name,
+                               std::uint32_t root_page_id) {
+    const auto table_index = find_index(table);
+    if (!table_index.has_value()) {
+        return Status::error(StatusCode::TableNotFound,
+                             std::format("таблица \"{}\" не найдена", table));
+    }
+    for (IndexInfo& index : tables_[*table_index].indexes) {
+        if (iequals(index.name, index_name)) {
+            index.root_page_id = root_page_id;
+            return Status::success();
+        }
+    }
+    return Status::error(StatusCode::IndexNotFound,
+                         std::format("индекс \"{}\" не найден", index_name));
+}
+
+/// Найти индекс по колонке таблицы.
+const IndexInfo* Catalog::find_index(std::string_view table,
+                                     std::string_view column) const {
+    const auto table_index = find_index(table);
+    if (!table_index.has_value()) {
+        return nullptr;
+    }
+    for (const IndexInfo& index : tables_[*table_index].indexes) {
+        if (iequals(index.column, column)) {
+            return &index;
+        }
+    }
+    return nullptr;
+}
+
+/// Найти индекс по имени во всём каталоге.
+Result<std::pair<std::string, const IndexInfo*>> Catalog::find_index_by_name(
+    std::string_view index_name) const {
+    for (const TableInfo& table : tables_) {
+        for (const IndexInfo& index : table.indexes) {
+            if (iequals(index.name, index_name)) {
+                return std::make_pair(table.name, &index);
+            }
+        }
+    }
+    return Status::error(StatusCode::IndexNotFound,
+                         std::format("индекс \"{}\" не найден", index_name));
+}
+
+/// Есть ли индекс с таким именем.
+bool Catalog::index_name_exists(std::string_view index_name) const {
+    for (const TableInfo& table : tables_) {
+        for (const IndexInfo& index : table.indexes) {
+            if (iequals(index.name, index_name)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Сериализовать каталог.
 std::vector<std::uint8_t> Catalog::serialize() const {
     ByteWriter writer;
@@ -249,6 +356,14 @@ std::vector<std::uint8_t> Catalog::serialize() const {
                 write_value(writer, column.default_value);
             }
         }
+
+        writer.u32(static_cast<std::uint32_t>(table.indexes.size()));
+        for (const IndexInfo& index : table.indexes) {
+            writer.string16(index.name);
+            writer.string16(index.column);
+            writer.u32(index.root_page_id);
+            writer.u8(index.unique ? 1 : 0);
+        }
     }
 
     return writer.take();
@@ -267,9 +382,10 @@ Status Catalog::deserialize(std::span<const std::uint8_t> data) {
     if (magic != kCatalogMagic) {
         return corrupted("неверная магия каталога");
     }
-    if (version != kCatalogVersion) {
+    if (version != 1 && version != kCatalogVersion) {
         return corrupted(std::format("неподдерживаемая версия каталога {}", version));
     }
+    const bool has_indexes = version >= 2;
     if (table_count > 1'000'000u) {
         return corrupted(std::format("подозрительное число таблиц: {}", table_count));
     }
@@ -321,13 +437,40 @@ Status Catalog::deserialize(std::span<const std::uint8_t> data) {
             columns.push_back(std::move(column));
         }
 
+        std::vector<IndexInfo> indexes;
+        if (has_indexes) {
+            std::uint32_t index_count = 0;
+            if (!reader.u32(index_count)) {
+                return corrupted("каталог обрывается на числе индексов");
+            }
+            if (index_count > 10'000u) {
+                return corrupted(std::format("подозрительное число индексов: {}", index_count));
+            }
+            indexes.reserve(index_count);
+            for (std::uint32_t index_number = 0; index_number < index_count; ++index_number) {
+                IndexInfo index;
+                std::uint8_t unique_flag = 0;
+                if (!reader.string16(index.name) || !reader.string16(index.column) ||
+                    !reader.u32(index.root_page_id) || !reader.u8(unique_flag)) {
+                    return corrupted("каталог обрывается на описании индекса");
+                }
+                index.unique = unique_flag != 0;
+                if (index.name.empty() || index.column.empty() ||
+                    index.root_page_id == kInvalidPageId) {
+                    return corrupted("некорректное описание индекса в каталоге");
+                }
+                indexes.push_back(std::move(index));
+            }
+        }
+
         Schema schema(std::move(columns));
         const Status valid = schema.validate();
         if (!valid.ok()) {
             return corrupted(std::format("схема таблицы \"{}\" некорректна: {}", table_name,
                                          valid.message()));
         }
-        tables.push_back(TableInfo{std::move(table_name), std::move(schema), first_page_id});
+        tables.push_back(TableInfo{std::move(table_name), std::move(schema), first_page_id,
+                                   std::move(indexes)});
     }
 
     tables_ = std::move(tables);

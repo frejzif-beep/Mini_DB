@@ -177,6 +177,33 @@ Status TableHeap::delete_tuple(RID rid) {
     return buffer_pool_.unpin_page(rid.page_id, true);
 }
 
+/// Прочитать один кортеж по RID.
+Result<std::vector<std::uint8_t>> TableHeap::get_tuple(RID rid) const {
+    if (!init_status_.ok()) {
+        return init_status_;
+    }
+    auto page = buffer_pool_.fetch_page(rid.page_id);
+    if (!page.ok()) {
+        return page.status();
+    }
+    if (page.value()->type() != PageType::TableData) {
+        (void)buffer_pool_.unpin_page(rid.page_id, false);
+        return Status::error(StatusCode::FileCorrupted,
+                             std::format("страница {} не является страницей данных",
+                                         rid.page_id));
+    }
+
+    SlottedPage slotted(*page.value());
+    if (slotted.is_deleted(rid.slot)) {
+        (void)buffer_pool_.unpin_page(rid.page_id, false);
+        return Status::error(StatusCode::PageNotFound,
+                             std::format("кортеж {}/{} удалён", rid.page_id, rid.slot));
+    }
+    auto tuple = slotted.get_tuple(rid.slot);
+    (void)buffer_pool_.unpin_page(rid.page_id, false);
+    return tuple;
+}
+
 /// Прочитать все живые кортежи.
 Result<TableScan> TableHeap::scan() const {
     if (!init_status_.ok()) {

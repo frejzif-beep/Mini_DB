@@ -47,6 +47,9 @@ public:
     /// Удалить кортеж по RID и перепаковать страницу.
     [[nodiscard]] Status delete_tuple(RID rid);
 
+    /// Прочитать один кортеж по RID (для IndexScan).
+    [[nodiscard]] Result<std::vector<std::uint8_t>> get_tuple(RID rid) const;
+
     /// Прочитать все живые кортежи таблицы.
     [[nodiscard]] Result<TableScan> scan() const;
 
