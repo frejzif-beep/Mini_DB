@@ -46,6 +46,10 @@ struct DatabaseStats {
     std::size_t dirty_pages = 0;
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
+    std::uint64_t lock_granted = 0;
+    std::uint64_t lock_waits = 0;
+    std::uint64_t lock_timeouts = 0;
+    std::uint64_t lock_deadlocks = 0;
     double last_query_seconds = 0.0;
     std::uint32_t last_pages_read = 0;
     std::uint64_t last_rows = 0;

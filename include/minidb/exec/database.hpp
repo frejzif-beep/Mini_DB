@@ -14,13 +14,17 @@
 #include "minidb/storage/buffer_pool.hpp"
 #include "minidb/storage/disk_manager.hpp"
 #include "minidb/storage/table_heap.hpp"
+#include "minidb/txn/lock_manager.hpp"
 #include "minidb/txn/transaction_manager.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 
 namespace minidb {
@@ -79,8 +83,17 @@ public:
     /// Сбросить страницы и очистить журнал (CHECKPOINT).
     [[nodiscard]] Status checkpoint();
 
+    /// Задать таймаут ожидания блокировки.
+    void set_lock_timeout(std::chrono::milliseconds timeout);
+
+    /// Снимок статистики менеджера блокировок.
+    [[nodiscard]] LockStats lock_stats() const;
+
     /// Есть ли активная транзакция.
     [[nodiscard]] bool transaction_active() const noexcept { return txn_.active(); }
+
+    /// Владеет ли текущий поток активной транзакцией.
+    [[nodiscard]] bool is_transaction_owner() const noexcept;
 
     /// Состояние транзакции.
     [[nodiscard]] TransactionState transaction_state() const noexcept { return txn_.state(); }
@@ -162,6 +175,23 @@ private:
     /// Путь к файлу журнала WAL.
     [[nodiscard]] std::string wal_path() const;
 
+    /// Владелец блокировок текущей операции (0 — автозафиксация).
+    [[nodiscard]] std::uint32_t lock_holder() const noexcept;
+
+    /// Имена таблиц, которые затрагивает инструкция.
+    [[nodiscard]] std::vector<std::string> statement_tables(
+        const sql::Statement& statement) const;
+
+    /// Нужна ли инструкции монопольная блокировка.
+    [[nodiscard]] static bool statement_writes(sql::StatementKind kind) noexcept;
+
+    /// Стабильный id ресурса блокировки для таблицы.
+    [[nodiscard]] std::uint32_t lock_id_for(std::string_view table);
+
+    /// Захватить блокировки таблиц инструкции (до выполнения).
+    [[nodiscard]] Status acquire_statement_locks(const sql::Statement& statement,
+                                                 std::uint32_t holder);
+
     std::unique_ptr<DiskManager> disk_;
     std::unique_ptr<BufferPoolManager> buffer_pool_;
     std::unique_ptr<WriteAheadLog> wal_;
@@ -169,6 +199,12 @@ private:
     std::unordered_map<std::string, std::unique_ptr<TableHeap>> heaps_;
     bool catalog_dirty_ = false;
     TransactionManager txn_;
+    LockManager lock_manager_;
+    mutable std::recursive_mutex engine_mutex_;
+    mutable std::mutex lock_registry_mutex_;
+    std::unordered_map<std::string, std::uint32_t> table_lock_ids_;
+    std::uint32_t next_lock_id_ = 1;
+    std::thread::id txn_owner_;
     double last_query_seconds_ = 0.0;
     std::uint32_t last_pages_read_ = 0;
     std::uint64_t last_rows_ = 0;

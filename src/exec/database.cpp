@@ -55,6 +55,29 @@ std::string table_key(std::string_view name) {
     return to_lower_ascii(trim_copy(name));
 }
 
+/// Снимает блокировки автозафиксации при выходе из области видимости.
+class AutoLockRelease {
+public:
+    /// Запомнить менеджер, владельца и признак автозафиксации.
+    AutoLockRelease(LockManager& locks, std::uint32_t holder, bool active) noexcept
+        : locks_(locks), holder_(holder), active_(active) {}
+
+    /// Освободить блокировки, если операция была автозафиксированной.
+    ~AutoLockRelease() {
+        if (active_) {
+            (void)locks_.unlock_all(holder_);
+        }
+    }
+
+    AutoLockRelease(const AutoLockRelease&) = delete;
+    AutoLockRelease& operator=(const AutoLockRelease&) = delete;
+
+private:
+    LockManager& locks_;
+    std::uint32_t holder_;
+    bool active_;
+};
+
 /// Спецификация COUNT в SELECT.
 struct CountSpec {
     bool star = false;
@@ -960,6 +983,7 @@ Status Database::recover_from_wal() {
 
 /// Начать транзакцию.
 Status Database::begin_transaction() {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
     auto begun = txn_.begin();
     if (!begun.ok()) {
         return begun.status();
@@ -985,12 +1009,14 @@ Status Database::begin_transaction() {
         return synced;
     }
     buffer_pool_->set_transaction(txn_id);
+    txn_owner_ = std::this_thread::get_id();
     return Status::success();
 }
 
 /// Зафиксировать транзакцию.
 Status Database::commit_transaction() {
-    if (!txn_.active()) {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    if (!is_transaction_owner()) {
         return Status::error(StatusCode::NoActiveTransaction, "нет активной транзакции");
     }
     if (catalog_dirty_) {
@@ -1019,12 +1045,18 @@ Status Database::commit_transaction() {
         return cleared;
     }
     buffer_pool_->set_transaction(0);
-    return txn_.commit();
+    const Status committed = txn_.commit();
+    if (committed.ok()) {
+        (void)lock_manager_.unlock_all(txn_id);
+        txn_owner_ = std::thread::id{};
+    }
+    return committed;
 }
 
 /// Откатить транзакцию.
 Status Database::rollback_transaction() {
-    if (!txn_.active()) {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    if (!is_transaction_owner()) {
         return Status::error(StatusCode::NoActiveTransaction, "нет активной транзакции");
     }
     const std::uint32_t txn_id = txn_.current_id();
@@ -1057,11 +1089,15 @@ Status Database::rollback_transaction() {
         return cleared;
     }
     buffer_pool_->set_transaction(0);
-    return txn_.rollback();
+    const Status rolled_back = txn_.rollback();
+    (void)lock_manager_.unlock_all(txn_id);
+    txn_owner_ = std::thread::id{};
+    return rolled_back;
 }
 
 /// Сбросить страницы и очистить журнал.
 Status Database::checkpoint() {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
     if (txn_.active()) {
         return Status::error(StatusCode::TransactionAlreadyActive,
                              "CHECKPOINT внутри транзакции не поддерживается");
@@ -1084,6 +1120,7 @@ Status Database::checkpoint() {
 
 /// Сбросить всё на диск.
 Status Database::flush() {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
     if (catalog_dirty_) {
         const Status saved = save_catalog();
         if (!saved.ok()) {
@@ -1122,12 +1159,171 @@ void Database::record_query(double seconds, std::uint32_t pages_read, std::uint6
     last_plan_ = std::move(plan);
 }
 
+/// Владеет ли текущий поток активной транзакцией.
+bool Database::is_transaction_owner() const noexcept {
+    return txn_.active() && txn_owner_ == std::this_thread::get_id();
+}
+
+/// Владелец блокировок текущей операции (0 — автозафиксация).
+std::uint32_t Database::lock_holder() const noexcept {
+    return is_transaction_owner() ? txn_.current_id() : 0u;
+}
+
+/// Имена таблиц, которые затрагивает инструкция.
+std::vector<std::string> Database::statement_tables(const sql::Statement& statement) const {
+    std::vector<std::string> tables;
+    switch (statement.kind()) {
+        case sql::StatementKind::CreateTable:
+            tables.push_back(static_cast<const sql::CreateTableStmt&>(statement).table);
+            break;
+        case sql::StatementKind::DropTable:
+            tables.push_back(static_cast<const sql::DropTableStmt&>(statement).table);
+            break;
+        case sql::StatementKind::CreateIndex:
+            tables.push_back(static_cast<const sql::CreateIndexStmt&>(statement).table);
+            break;
+        case sql::StatementKind::DropIndex:
+            // Имя индекса не даёт имени таблицы без обращения к каталогу;
+            // DDL и так сериализуется engine-мьютексом, таблицу не блокируем.
+            break;
+        case sql::StatementKind::DescribeTable:
+            tables.push_back(static_cast<const sql::DescribeStmt&>(statement).table);
+            break;
+        case sql::StatementKind::Insert:
+            tables.push_back(static_cast<const sql::InsertStmt&>(statement).table);
+            break;
+        case sql::StatementKind::Select: {
+            const auto& select = static_cast<const sql::SelectStmt&>(statement);
+            if (select.has_from) {
+                tables.push_back(select.from_table);
+            }
+            for (const sql::JoinClause& join : select.joins) {
+                tables.push_back(join.table);
+            }
+            break;
+        }
+        case sql::StatementKind::Update:
+            tables.push_back(static_cast<const sql::UpdateStmt&>(statement).table);
+            break;
+        case sql::StatementKind::Delete:
+            tables.push_back(static_cast<const sql::DeleteStmt&>(statement).table);
+            break;
+        case sql::StatementKind::Explain: {
+            const auto& explain = static_cast<const sql::ExplainStmt&>(statement);
+            if (explain.statement != nullptr) {
+                return statement_tables(*explain.statement);
+            }
+            break;
+        }
+        case sql::StatementKind::Begin:
+        case sql::StatementKind::Commit:
+        case sql::StatementKind::Rollback:
+        case sql::StatementKind::Checkpoint:
+            break;
+    }
+    return tables;
+}
+
+/// Нужна ли инструкции монопольная блокировка.
+bool Database::statement_writes(sql::StatementKind kind) noexcept {
+    switch (kind) {
+        case sql::StatementKind::CreateTable:
+        case sql::StatementKind::DropTable:
+        case sql::StatementKind::CreateIndex:
+        case sql::StatementKind::DropIndex:
+        case sql::StatementKind::Insert:
+        case sql::StatementKind::Update:
+        case sql::StatementKind::Delete:
+            return true;
+        case sql::StatementKind::DescribeTable:
+        case sql::StatementKind::Select:
+        case sql::StatementKind::Explain:
+        case sql::StatementKind::Begin:
+        case sql::StatementKind::Commit:
+        case sql::StatementKind::Rollback:
+        case sql::StatementKind::Checkpoint:
+            return false;
+    }
+    return false;
+}
+
+/// Стабильный id ресурса блокировки для таблицы.
+std::uint32_t Database::lock_id_for(std::string_view table) {
+    const std::string key = table_key(table);
+    std::lock_guard<std::mutex> guard(lock_registry_mutex_);
+    const auto found = table_lock_ids_.find(key);
+    if (found != table_lock_ids_.end()) {
+        return found->second;
+    }
+    const std::uint32_t id = next_lock_id_++;
+    table_lock_ids_.emplace(key, id);
+    return id;
+}
+
+/// Захватить блокировки таблиц инструкции (до выполнения).
+Status Database::acquire_statement_locks(const sql::Statement& statement,
+                                         std::uint32_t holder) {
+    const sql::StatementKind kind = statement.kind();
+    if (kind == sql::StatementKind::Begin || kind == sql::StatementKind::Commit ||
+        kind == sql::StatementKind::Rollback || kind == sql::StatementKind::Checkpoint ||
+        kind == sql::StatementKind::Explain) {
+        return Status::success();
+    }
+
+    const bool write = statement_writes(kind);
+    std::vector<std::uint32_t> ids;
+    for (const std::string& name : statement_tables(statement)) {
+        ids.push_back(lock_id_for(name));
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+
+    std::vector<std::uint32_t> acquired;
+    for (const std::uint32_t id : ids) {
+        const std::optional<LockMode> held = lock_manager_.lock_mode(holder, id);
+        if (held.has_value() && (!write || *held == LockMode::Exclusive)) {
+            continue;
+        }
+        const Status status = write ? lock_manager_.lock_exclusive(holder, id)
+                                    : lock_manager_.lock_shared(holder, id);
+        if (!status.ok()) {
+            for (const std::uint32_t rollback_id : acquired) {
+                (void)lock_manager_.unlock(holder, rollback_id);
+            }
+            return status;
+        }
+        if (!held.has_value()) {
+            acquired.push_back(id);
+        }
+    }
+    return Status::success();
+}
+
+/// Снимок статистики менеджера блокировок.
+LockStats Database::lock_stats() const {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    return lock_manager_.stats();
+}
+
+/// Задать таймаут ожидания блокировки.
+void Database::set_lock_timeout(std::chrono::milliseconds timeout) {
+    lock_manager_.set_timeout(timeout);
+}
+
 /// Выполнить DDL.
 Result<exec::DdlResult> Database::execute_ddl(const sql::Statement& statement) {
-    if (txn_.active() && statement.kind() != sql::StatementKind::DescribeTable) {
+    if (is_transaction_owner() && statement.kind() != sql::StatementKind::DescribeTable) {
         return Status::error(StatusCode::NotImplemented,
                              "DDL внутри транзакции не поддерживается");
     }
+    const std::uint32_t holder = lock_holder();
+    const Status locked = acquire_statement_locks(statement, holder);
+    if (!locked.ok()) {
+        return locked;
+    }
+    AutoLockRelease release(lock_manager_, holder, !is_transaction_owner());
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    buffer_pool_->set_transaction(holder);
     if (statement.kind() == sql::StatementKind::CreateIndex) {
         const auto& create = static_cast<const sql::CreateIndexStmt&>(statement);
         auto table = catalog_.find_table(create.table);
@@ -1555,6 +1751,15 @@ Status Database::sync_index_roots(const TableInfo& table) {
 Result<exec::InsertResult> Database::execute_insert(const sql::InsertStmt& statement) {
     const auto start = std::chrono::steady_clock::now();
 
+    const std::uint32_t holder = lock_holder();
+    const Status locked = acquire_statement_locks(statement, holder);
+    if (!locked.ok()) {
+        return locked;
+    }
+    AutoLockRelease release(lock_manager_, holder, !is_transaction_owner());
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    buffer_pool_->set_transaction(holder);
+
     auto table = catalog_.find_table(statement.table);
     if (!table.ok()) {
         return table.status();
@@ -1662,7 +1867,7 @@ Result<exec::InsertResult> Database::execute_insert(const sql::InsertStmt& state
         catalog_dirty_ = true;
     }
 
-    if (!txn_.active()) {
+    if (!is_transaction_owner()) {
         const Status flushed = flush_pages();
         if (!flushed.ok()) {
             return flushed;
@@ -1679,6 +1884,15 @@ Result<exec::InsertResult> Database::execute_insert(const sql::InsertStmt& state
 /// Выполнить SELECT.
 Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& statement) {
     const auto start = std::chrono::steady_clock::now();
+
+    const std::uint32_t holder = lock_holder();
+    const Status locked = acquire_statement_locks(statement, holder);
+    if (!locked.ok()) {
+        return locked;
+    }
+    AutoLockRelease release(lock_manager_, holder, !is_transaction_owner());
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    buffer_pool_->set_transaction(holder);
 
     if (!statement.has_from) {
         Schema empty_schema;
@@ -2296,6 +2510,15 @@ Result<exec::SelectResult> Database::execute_select(const sql::SelectStmt& state
 Result<exec::UpdateResult> Database::execute_update(const sql::UpdateStmt& statement) {
     const auto start = std::chrono::steady_clock::now();
 
+    const std::uint32_t holder = lock_holder();
+    const Status locked = acquire_statement_locks(statement, holder);
+    if (!locked.ok()) {
+        return locked;
+    }
+    AutoLockRelease release(lock_manager_, holder, !is_transaction_owner());
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    buffer_pool_->set_transaction(holder);
+
     auto table = catalog_.find_table(statement.table);
     if (!table.ok()) {
         return table.status();
@@ -2425,7 +2648,7 @@ Result<exec::UpdateResult> Database::execute_update(const sql::UpdateStmt& state
     }
 
     const std::size_t updated = pending.size();
-    if (!txn_.active()) {
+    if (!is_transaction_owner()) {
         const Status flushed = flush_pages();
         if (!flushed.ok()) {
             return flushed;
@@ -2442,6 +2665,15 @@ Result<exec::UpdateResult> Database::execute_update(const sql::UpdateStmt& state
 /// Выполнить DELETE.
 Result<exec::DeleteResult> Database::execute_delete(const sql::DeleteStmt& statement) {
     const auto start = std::chrono::steady_clock::now();
+
+    const std::uint32_t holder = lock_holder();
+    const Status locked = acquire_statement_locks(statement, holder);
+    if (!locked.ok()) {
+        return locked;
+    }
+    AutoLockRelease release(lock_manager_, holder, !is_transaction_owner());
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
+    buffer_pool_->set_transaction(holder);
 
     auto table = catalog_.find_table(statement.table);
     if (!table.ok()) {
@@ -2496,7 +2728,7 @@ Result<exec::DeleteResult> Database::execute_delete(const sql::DeleteStmt& state
     }
 
     const std::size_t removed = targets.size();
-    if (!txn_.active()) {
+    if (!is_transaction_owner()) {
         const Status flushed = flush_pages();
         if (!flushed.ok()) {
             return flushed;
@@ -2513,6 +2745,7 @@ Result<exec::DeleteResult> Database::execute_delete(const sql::DeleteStmt& state
 
 /// Построить план выполнения.
 Result<std::string> Database::explain(const sql::Statement& statement) {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
     switch (statement.kind()) {
         case sql::StatementKind::Select: {
             const auto& select = static_cast<const sql::SelectStmt&>(statement);
@@ -2771,6 +3004,7 @@ Result<std::string> Database::explain(const sql::Statement& statement) {
 
 /// Число живых строк таблицы.
 Result<std::uint64_t> Database::row_count(std::string_view table) const {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
     const TableHeap* heap = find_heap(table);
     if (heap == nullptr) {
         return Status::error(StatusCode::TableNotFound,
@@ -2781,6 +3015,7 @@ Result<std::uint64_t> Database::row_count(std::string_view table) const {
 
 /// Статистика БД и последнего запроса.
 exec::DatabaseStats Database::stats() const {
+    std::lock_guard<std::recursive_mutex> guard(engine_mutex_);
     exec::DatabaseStats result;
     result.page_count = disk_->page_count();
     result.pool_size = buffer_pool_->pool_size();
@@ -2788,6 +3023,11 @@ exec::DatabaseStats Database::stats() const {
     result.dirty_pages = buffer_pool_->dirty_pages();
     result.hits = buffer_pool_->hits();
     result.misses = buffer_pool_->misses();
+    const LockStats locks = lock_manager_.stats();
+    result.lock_granted = locks.granted;
+    result.lock_waits = locks.waits;
+    result.lock_timeouts = locks.timeouts;
+    result.lock_deadlocks = locks.deadlocks;
     result.last_query_seconds = last_query_seconds_;
     result.last_pages_read = last_pages_read_;
     result.last_rows = last_rows_;
