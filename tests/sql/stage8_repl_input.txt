@@ -1,0 +1,7 @@
+BEGIN;
+INSERT INTO accounts (id, owner, balance) VALUES (10, 'REPL', 1000);
+SELECT * FROM accounts ORDER BY id;
+ROLLBACK;
+SELECT COUNT(*) FROM accounts;
+.stats
+.quit
