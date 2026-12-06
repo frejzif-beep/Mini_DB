@@ -1,0 +1,11 @@
+BEGIN;
+INSERT INTO accounts (id, owner, balance) VALUES (6, 'REPL', 600);
+SELECT * FROM accounts ORDER BY id;
+ROLLBACK;
+SELECT COUNT(*) FROM accounts;
+BEGIN;
+UPDATE accounts SET balance = balance + 10 WHERE id = 1;
+COMMIT;
+CHECKPOINT;
+.stats
+.quit

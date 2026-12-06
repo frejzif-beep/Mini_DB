@@ -384,7 +384,8 @@ MINIDB_TEST(parser, trailing_text_after_statement) {
 /// Ошибка: неизвестная инструкция.
 MINIDB_TEST(parser, unknown_statement) {
     const auto status = parse_error("GRANT ALL ON t;");
-    CHECK(status.message().find("UPDATE, DELETE или EXPLAIN") != std::string_view::npos);
+    CHECK(status.message().find("UPDATE, DELETE, EXPLAIN") != std::string_view::npos);
+    CHECK(status.message().find("ROLLBACK или CHECKPOINT") != std::string_view::npos);
 }
 
 /// Ошибка: неожиданное ключевое слово вместо выражения.
