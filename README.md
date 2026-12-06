@@ -3,7 +3,7 @@
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
 B+Tree-индексы, транзакции с WAL и восстановлением после сбоя, консольный REPL.
 
-**Этап 6 завершён. Следующий этап — 7 (транзакции, WAL и восстановление).**
+**Этап 7 завершён. Следующий этап — 8 (блокировки и многопользовательский режим).**
 
 ## Что уже работает
 
@@ -35,16 +35,21 @@ B+Tree-индексы, транзакции с WAL и восстановлени
 - **Агрегация и JOIN:** `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, `HAVING`,
   `INNER JOIN` (hash для равенства, nested loop иначе), `LEFT JOIN`, алиасы
   таблиц и `t.col`, `ORDER BY` по агрегату.
+- **Транзакции и WAL:** `BEGIN`, `COMMIT`, `ROLLBACK`, `CHECKPOINT`, журнал
+  упреждающей записи с образами страниц «до»/«после», CRC32 и обработка обрыва
+  последней записи (torn write), восстановление при открытии БД (redo
+  зафиксированных, undo незафиксированных). Автозафиксированный DML сбрасывает
+  страницы сразу; явная транзакция пишет WAL.
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
   `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.indexes`,
   `.stats`, `.explain`, `.quit`; режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 241 unit-тест на `Status`, `Result`, `Value`,
+- Тестовый микро-фреймворк и 249 unit-тестов на `Status`, `Result`, `Value`,
   `TypeId`, логирование, лексер, парсер, схему, каталог, DDL, страницы,
   DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
-  вычислитель выражений, B+Tree, агрегаты, JOIN и Database.
+  вычислитель выражений, B+Tree, агрегаты, JOIN, транзакции, WAL и Database.
 
-DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле.
-Транзакции и WAL — этап 7.
+DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле;
+транзакции и восстановление после сбоя работают через WAL.
 
 ## Требования
 
@@ -291,6 +296,62 @@ build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_reopen.sql
 build-mingw\minidb.exe --no-color data\stage6.mdb < tests\sql\stage6_repl_input.txt
 ```
 
+### Скрипт этапа 7: транзакции и восстановление
+
+```bat
+del data\stage7.mdb data\stage7.mdb.wal
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_demo.sql
+```
+
+```
+OK  CREATE TABLE accounts  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
+OK  INSERT accounts  ·  строк вставлено 1  ·  0.001 c
+...
+OK  BEGIN  ·  0.001 c
+OK  INSERT accounts  ·  строк вставлено 1  ·  0.001 c
+OK  UPDATE accounts  ·  строк обновлено 1  ·  0.001 c
+OK  COMMIT  ·  0.003 c
++----+-------+---------+
+| id | owner | balance |
++----+-------+---------+
+|  1 | Анна  |     150 |
+|  2 | Борис |     200 |
+|  3 | Вера  |     300 |
++----+-------+---------+
+OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
+...
+OK  ROLLBACK  ·  0.003 c
+...
+OK  CHECKPOINT  ·  0.001 c
++----------+-------+
+| accounts | total |
++----------+-------+
+|        4 |  1150 |
++----------+-------+
+```
+
+`COMMIT` сохраняет изменения, `ROLLBACK` их отбрасывает, `CHECKPOINT` сбрасывает
+страницы и очищает журнал. Проверка после перезапуска:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_reopen.sql
+```
+
+Восстановление после сбоя: скрипт `stage7_crash.sql` открывает транзакцию и вставляет
+строку без `COMMIT`, а затем процесс завершается с активной транзакцией (имитация сбоя).
+При повторном открытии незафиксированное изменение откатывается по WAL:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_crash.sql
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_reopen.sql
+```
+
+Сессия REPL с `BEGIN`/`ROLLBACK`/`CHECKPOINT` и `.stats`:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage7.mdb < tests\sql\stage7_repl_input.txt
+```
+
 ### Одна команда или скрипт
 
 ```bat
@@ -335,6 +396,9 @@ build-mingw\minidb_tests.exe --filter=database
 build-mingw\minidb_tests.exe --filter=database_stage4
 build-mingw\minidb_tests.exe --filter=database_stage5
 build-mingw\minidb_tests.exe --filter=database_stage6
+build-mingw\minidb_tests.exe --filter=database_stage7
+build-mingw\minidb_tests.exe --filter=wal
+build-mingw\minidb_tests.exe --filter=transaction_manager
 build-mingw\minidb_tests.exe --filter=bplus_tree
 build-mingw\minidb_tests.exe --filter=expression_evaluator
 build-mingw\minidb_tests.exe --list

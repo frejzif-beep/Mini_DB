@@ -1,6 +1,6 @@
 # MiniDB — грамматика поддерживаемого SQL
 
-Документ описывает подмножество SQL, которое MiniDB понимает на этапе 6.
+Документ описывает подмножество SQL, которое MiniDB понимает на этапе 7.
 Запись в форме Бэкуса—Наура упрощена: `*` — ноль или более, `?` — необязательно,
 `|` — альтернатива, `[...]` — группировка.
 
@@ -27,7 +27,8 @@ statement      := create_table
                 | select
                 | update
                 | delete
-                | explain ;
+                | explain
+                | transaction ;
 
 create_table   := CREATE TABLE name '(' column_def (',' column_def)* ')' ;
 
@@ -89,6 +90,8 @@ assignment     := name '=' expression ;
 delete         := DELETE FROM name [ WHERE expression ] ;
 
 explain        := EXPLAIN statement ;
+
+transaction    := BEGIN | COMMIT | ROLLBACK | CHECKPOINT ;
 ```
 
 Примечания:
@@ -113,6 +116,18 @@ explain        := EXPLAIN statement ;
 - `HAVING` фильтрует группы после агрегатов и может ссылаться на агрегаты.
   Неагрегированные колонки в `SELECT`/`HAVING` должны входить в `GROUP BY`.
 - `ORDER BY` может сортировать по агрегату или его алиасу.
+- `BEGIN` открывает транзакцию; вложенный `BEGIN` — ошибка `E-TXN-01`
+  (`TRANSACTION_ALREADY_ACTIVE`). `COMMIT` фиксирует изменения, `ROLLBACK`
+  откатывает их к состоянию до `BEGIN`.
+- `COMMIT`/`ROLLBACK` без активной транзакции — ошибка `E-TXN-02`
+  (`NO_ACTIVE_TRANSACTION`).
+- `CHECKPOINT` сбрасывает грязные страницы на диск и очищает журнал WAL;
+  внутри транзакции он запрещён (ошибка `E-TXN-01`).
+- DDL (`CREATE`/`DROP`) внутри транзакции не поддерживается (кроме `DESCRIBE`)
+  и возвращает `E-INT-02` (`NOT_IMPLEMENTED`); после `COMMIT`/`ROLLBACK`
+  DDL снова разрешён.
+- Вне явной транзакции каждая инструкция `INSERT`/`UPDATE`/`DELETE`
+  автозафиксируется: изменения сбрасываются на диск сразу.
 
 ---
 

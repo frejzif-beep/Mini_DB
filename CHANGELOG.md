@@ -1248,3 +1248,161 @@ build-werror-stage6\minidb_tests.exe
 
 **Этап 7 — транзакции, WAL и восстановление:** `BEGIN/COMMIT/ROLLBACK`,
 журнал упреждающей записи, `CHECKPOINT`, redo/undo при открытии БД.
+
+---
+
+## Этап 7 — Транзакции, WAL и восстановление (2026-12-06) — готово
+
+### Коротко
+
+MiniDB научилась **транзакциям** и **crash-safety**. Работают `BEGIN`, `COMMIT`,
+`ROLLBACK` и `CHECKPOINT`. Изменения страниц пишутся в **журнал упреждающей записи
+(WAL)** с полными образами «до» и «после», поэтому при аварийном завершении процесса
+БД восстанавливается: зафиксированные транзакции повторяются (redo), незафиксированные
+откатываются (undo). Автозафиксированный DML (вне явной транзакции) по-прежнему
+сбрасывает страницы сразу и не требует журнала — поэтому вставка 100 000 строк
+не замедлилась.
+
+### Что сделано
+
+1. **Журнал WAL (`WriteAheadLog`).** Append-only файл рядом с БД (`<db>.wal`) с записями
+   `Begin/Commit/Abort/PageUpdate`. Формат записи:
+   `magic(u32) | type(u8) | txn(u32) | page_id(u32) | payload_size(u32) | lsn(u64) | payload | crc32(u32)`.
+   Для `PageUpdate` payload — это склейка образов «до» и «после». CRC32 считается по всем
+   байтам записи, кроме самого поля CRC.
+
+2. **Обработка обрыва (torn write).** Чтение останавливается на первой неполной или
+   повреждённой записи: неверная длина, несовпадение magic или CRC. Хвост журнала
+   безопасно отбрасывается — это нормальный случай после сбоя во время записи.
+
+3. **`TransactionManager`.** Простое состояние `None → Active → Committed/Aborted`.
+   Запрещает вложенные `BEGIN` (`TransactionAlreadyActive`) и `COMMIT`/`ROLLBACK`
+   без активной транзакции (`NoActiveTransaction`). Менеджер только хранит состояние —
+   журнал пишет `WriteAheadLog`, а связывает их `Database`.
+
+4. **Интеграция с буферным пулом.** `BufferPoolManager` получил `attach_wal`,
+   `set_transaction` и `discard_page`. При загрузке страницы запоминается образ «до»;
+   при `unpin_page(dirty=true)` и при вытеснении грязной страницы образы «до»/«после»
+   пишутся в WAL **до** записи страницы на диск. `flush_page`/`flush_all` синхронизируют
+   журнал перед записью страниц.
+
+5. **Границы транзакций в `Database`.** `begin_transaction` пишет `Begin` в WAL и
+   регистрирует id; `commit_transaction` пишет `Commit`, сбрасывает страницы и очищает
+   журнал; `rollback_transaction` восстанавливает образы «до» в обратном порядке,
+   сбрасывает страницы и очищает журнал; `checkpoint` сбрасывает страницы и обнуляет WAL.
+
+6. **Восстановление при открытии.** `recover_from_wal` читает журнал, находит
+   зафиксированные транзакции, применяет их образы «после» (redo), затем для
+   незафиксированных применяет образы «до» в обратном порядке (undo), пересчитывает
+   заголовок файла (`repair_header`) и очищает журнал.
+
+7. **SQL и REPL.** Лексер/парсер понимают `BEGIN`, `COMMIT`, `ROLLBACK`, `CHECKPOINT`;
+   добавлены `StatementKind` и AST-структуры. REPL выполняет их и печатает `OK`.
+
+8. **DDL внутри транзакции запрещён** (кроме `DESCRIBE`) — возвращается `NotImplemented`,
+   чтобы не смешивать изменения каталога с журналом данных. После `ROLLBACK` DDL снова
+   разрешён.
+
+9. **Симуляция сбоя.** Деструктор `Database` при активной транзакции **не** сбрасывает
+   страницы и оставляет журнал — это детерминированная имитация аварийного завершения
+   для тестов и демо.
+
+10. **Тесты.** Добавлено 8 тестов: `test_wal.cpp` (журнал и переигрывание, torn write,
+    состояния менеджера транзакций) и `test_database_stage7.cpp` (сохранение `COMMIT`,
+    откат `ROLLBACK`, откат незафиксированного при «сбое», очистка WAL на `CHECKPOINT`,
+    ошибки переходов и запрет DDL). Всего — **249 тестов**, зелёные в Debug и в Release
+    с `-DMINIDB_WERROR=ON`.
+
+11. **Демо.** `tests/sql/stage7_demo.sql` (commit/rollback/checkpoint),
+    `stage7_reopen.sql` (данные после перезапуска), `stage7_crash.sql` + повторный
+    `stage7_reopen.sql` (восстановление после сбоя), `stage7_repl_input.txt` — сессия REPL.
+
+### Новые и изменённые файлы
+
+| Файл | Что делает |
+|------|------------|
+| `include/minidb/txn/write_ahead_log.hpp`, `src/txn/write_ahead_log.cpp` | журнал WAL (новое) |
+| `include/minidb/txn/transaction_manager.hpp`, `src/txn/transaction_manager.cpp` | состояния транзакций (новое) |
+| `include/minidb/storage/disk_manager.hpp`, `src/storage/disk_manager.cpp` | `restore_page`, `repair_header` (изменены) |
+| `include/minidb/storage/buffer_pool.hpp`, `src/storage/buffer_pool.cpp` | образы «до», запись в WAL, `discard_page` (изменены) |
+| `include/minidb/sql/token.hpp`, `src/sql/token.cpp`, `src/sql/lexer.cpp` | токены `BEGIN/COMMIT/ROLLBACK/CHECKPOINT` (изменены) |
+| `include/minidb/sql/ast.hpp`, `src/sql/parser.cpp` | AST и разбор управляющих инструкций (изменены) |
+| `src/cli/repl.cpp` | выполнение `BEGIN/COMMIT/ROLLBACK/CHECKPOINT` (изменён) |
+| `src/exec/ddl_executor.cpp` | новые виды инструкций в switch (изменён) |
+| `include/minidb/exec/database.hpp`, `src/exec/database.cpp` | транзакции, recovery, autocommit-flush (изменены) |
+| `tests/unit/test_wal.cpp` | 3 теста журнала и менеджера транзакций |
+| `tests/unit/test_database_stage7.cpp` | 5 сквозных тестов транзакций |
+| `tests/sql/stage7_demo.sql`, `stage7_reopen.sql`, `stage7_crash.sql`, `stage7_repl_input.txt` | демонстрация этапа 7 |
+| `PLAN.md`, `CHANGELOG.md`, `README.md`, `docs/*` | документация этапа 7 |
+
+### Как проверить
+
+```bat
+scripts\test.bat
+```
+
+Ожидаемо: `Итого: 249 пройдено, 0 провалено`, затем `Все тесты пройдены.`
+
+Демонстрация (обычный сценарий):
+
+```bat
+del data\stage7.mdb data\stage7.mdb.wal
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_demo.sql
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_reopen.sql
+build-mingw\minidb.exe --no-color data\stage7.mdb < tests\sql\stage7_repl_input.txt
+```
+
+Демонстрация восстановления после сбоя:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_crash.sql
+build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_reopen.sql
+```
+
+Ожидаемо: после `stage7_crash.sql` (там `BEGIN; INSERT; UPDATE` без `COMMIT`) повторный
+`stage7_reopen.sql` показывает те же 4 счёта и сумму 1150 — незафиксированная строка
+«Призрак» и незафиксированное изменение баланса откатываются по WAL.
+
+Строгая сборка:
+
+```bat
+cmake -S . -B build-werror-stage7 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage7 -j
+build-werror-stage7\minidb_tests.exe
+```
+
+Ожидаемо: сборка без предупреждений и `249 пройдено, 0 провалено`.
+
+### Решения и почему так
+
+- **Полные образы страниц, а не пофайловые redo-записи.** Для учебного объёма данных
+  проще и надёжнее хранить образ «до» и «после» целиком: undo и redo — это просто
+  копирование байтов, не нужно восстанавливать отдельные поля. LSN в заголовке страницы
+  для инкрементального redo отложен.
+- **No-force на `COMMIT`.** `COMMIT` фиксирует запись `Commit` в журнале, но не обязан
+  немедленно сбрасывать страницы — их можно сбросить позже, а при сбое redo восстановит
+  состояние. Это дешевле, чем force-запись страниц.
+- **Steal при вытеснении.** Грязную страницу можно вытеснить до `COMMIT`, поэтому
+  образ «до» пишется в журнал ещё при вытеснении — иначе незафиксированное изменение
+  нельзя было бы откатить.
+- **Autocommit = force, явная транзакция = WAL.** Одиночный `INSERT` вне `BEGIN`
+  сразу сбрасывает страницы и не трогает журнал: это сохранило скорость вставки
+  100 000 строк и упростило recovery.
+- **DDL вне транзакции.** Изменение каталога — это отдельная структура; смешивать его
+  с журналом данных в рамках этой итерации не стали. DDL внутри `BEGIN` возвращает
+  понятную ошибку, а не тихо ломает согласованность.
+- **Сбой имитируется деструктором.** Аккуратно «убить» процесс в переносимом тесте
+  сложно, поэтому закрытие `Database` с активной транзакцией не сбрасывает страницы —
+  эффект для recovery тот же, что при реальном сбое.
+
+### Ограничения этапа
+
+- Нет блокировок и многопользовательского режима: одна сессия за раз — этап 8.
+- Нет LSN в заголовке страницы и инкрементального redo: используется полный образ.
+- WAL пишется одним файлом и полностью очищается на `CHECKPOINT`/recovery (без сегментов).
+- `BEGIN` не поддерживает уровни изоляции и точки сохранения (`SAVEPOINT`).
+
+### Что дальше
+
+**Этап 8 — блокировки и многопользовательский режим:** страничные S/X-блокировки,
+очередь ожидания, обнаружение deadlock, изоляция Read Committed.
