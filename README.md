@@ -3,7 +3,7 @@
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
 B+Tree-индексы, транзакции с WAL и восстановлением после сбоя, консольный REPL.
 
-**Этап 7 завершён. Следующий этап — 8 (блокировки и многопользовательский режим).**
+**Этап 8 завершён. Следующий этап — 9 (тесты, бенчмарки, устойчивость).**
 
 ## Что уже работает
 
@@ -40,16 +40,23 @@ B+Tree-индексы, транзакции с WAL и восстановлени
   последней записи (torn write), восстановление при открытии БД (redo
   зафиксированных, undo незафиксированных). Автозафиксированный DML сбрасывает
   страницы сразу; явная транзакция пишет WAL.
+- **Блокировки и многопоточность:** `LockManager` с блокировками ресурсов
+  shared/exclusive, очередью ожидания, таймаутом (`E-TXN-03`) и обнаружением
+  взаимных блокировок (`E-TXN-04`). Явная транзакция держит блокировки таблиц
+  до `COMMIT`/`ROLLBACK`; автозафиксированные инструкции безопасны при
+  параллельных потоках; `.stats` показывает счётчики блокировок.
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
   `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.indexes`,
   `.stats`, `.explain`, `.quit`; режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 249 unit-тестов на `Status`, `Result`, `Value`,
+- Тестовый микро-фреймворк и 261 unit-тест на `Status`, `Result`, `Value`,
   `TypeId`, логирование, лексер, парсер, схему, каталог, DDL, страницы,
   DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
-  вычислитель выражений, B+Tree, агрегаты, JOIN, транзакции, WAL и Database.
+  вычислитель выражений, B+Tree, агрегаты, JOIN, транзакции, WAL, блокировки
+  и Database.
 
 DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле;
-транзакции и восстановление после сбоя работают через WAL.
+транзакции и восстановление после сбоя работают через WAL; параллельные
+потоки защищены блокировками.
 
 ## Требования
 
@@ -352,6 +359,48 @@ build-mingw\minidb.exe --no-color data\stage7.mdb -f tests\sql\stage7_reopen.sql
 build-mingw\minidb.exe --no-color data\stage7.mdb < tests\sql\stage7_repl_input.txt
 ```
 
+### Скрипт этапа 8: блокировки и многопоточность
+
+```bat
+del data\stage8.mdb data\stage8.mdb.wal
+build-mingw\minidb.exe --no-color data\stage8.mdb -f tests\sql\stage8_demo.sql
+```
+
+```
+OK  CREATE TABLE accounts  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.001 c
+OK  INSERT accounts  ·  строк вставлено 1  ·  0.001 c
+...
+OK  BEGIN  ·  0.001 c
+OK  INSERT accounts  ·  строк вставлено 1  ·  0.001 c
+OK  UPDATE accounts  ·  строк обновлено 1  ·  0.001 c
+OK  COMMIT  ·  0.003 c
+...
+OK  ROLLBACK  ·  0.002 c
++----------+-------+
+| accounts | total |
++----------+-------+
+|        3 |   650 |
++----------+-------+
+```
+
+Явная транзакция держит монопольную блокировку таблицы до `COMMIT`/`ROLLBACK`.
+Статистику блокировок показывает `.stats`:
+
+```bat
+build-mingw\minidb.exe --no-color data\stage8.mdb < tests\sql\stage8_repl_input.txt
+```
+
+```
+Блокировки:       выдано 2, ожиданий 0, таймаутов 0, deadlock 0
+```
+
+Многопоточные тесты (стресс, изоляция, deadlock):
+
+```bat
+build-mingw\minidb_tests.exe --filter=lock_manager
+build-mingw\minidb_tests.exe --filter=database_stage8
+```
+
 ### Одна команда или скрипт
 
 ```bat
@@ -397,8 +446,10 @@ build-mingw\minidb_tests.exe --filter=database_stage4
 build-mingw\minidb_tests.exe --filter=database_stage5
 build-mingw\minidb_tests.exe --filter=database_stage6
 build-mingw\minidb_tests.exe --filter=database_stage7
+build-mingw\minidb_tests.exe --filter=database_stage8
 build-mingw\minidb_tests.exe --filter=wal
 build-mingw\minidb_tests.exe --filter=transaction_manager
+build-mingw\minidb_tests.exe --filter=lock_manager
 build-mingw\minidb_tests.exe --filter=bplus_tree
 build-mingw\minidb_tests.exe --filter=expression_evaluator
 build-mingw\minidb_tests.exe --list

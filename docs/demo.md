@@ -1,10 +1,11 @@
-# Ручная проверка и демо (этап 7)
+# Ручная проверка и демо (этап 8)
 
-Этап 7 — это **транзакции, WAL и восстановление**. MiniDB поддерживает
-`BEGIN`, `COMMIT`, `ROLLBACK`, `CHECKPOINT`, ведёт журнал упреждающей записи
-с образами страниц «до»/«после» и при открытии БД восстанавливает состояние:
-зафиксированные транзакции повторяются (redo), незафиксированные откатываются
-(undo). Автозафиксированный DML вне явной транзакции сбрасывает страницы сразу.
+Этап 8 — это **блокировки и многопользовательский режим**. MiniDB поддерживает
+`LockManager` с блокировками ресурсов shared/exclusive, очередью ожидания,
+таймаутом (`E-TXN-03`) и обнаружением взаимных блокировок (`E-TXN-04`). Явная
+транзакция держит блокировки таблиц до `COMMIT`/`ROLLBACK`; автозафиксированные
+инструкции безопасны при параллельных потоках. `.stats` показывает счётчики
+блокировок. Транзакции и WAL (этап 7) тоже работают — см. раздел 4.
 
 Ниже — команды и реальные ожидаемые выводы (Windows 11, GCC 15.2.0, CMake 4.3.1).
 
@@ -178,6 +179,22 @@ OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 баланса исчезли: при открытии БД журнал WAL откатил незафиксированную
 транзакцию. Зафиксированные данные остались на месте».
 
+Блокировки и многопоточность (этап 8):
+
+```bat
+del data\stage8.mdb data\stage8.mdb.wal
+build-mingw\minidb.exe --no-color data\stage8.mdb -f tests\sql\stage8_demo.sql
+build-mingw\minidb.exe --no-color data\stage8.mdb < tests\sql\stage8_repl_input.txt
+build-mingw\minidb_tests.exe --filter=lock_manager
+```
+
+`.stats` печатает `Блокировки: выдано 2, ожиданий 0, таймаутов 0, deadlock 0`,
+а тест `lock_manager.deadlock_detected` показывает обнаружение взаимной блокировки.
+
+**Что сказать:** «Транзакция держит монопольную блокировку таблицы до COMMIT,
+поэтому другие потоки не видят незафиксированных данных; взаимные блокировки
+распознаются и не приводят к зависанию».
+
 ---
 
 ## 5. План и статистика в REPL
@@ -236,12 +253,12 @@ build-mingw\minidb_tests.exe
 
 ```
 ...
-Итого: 249 пройдено, 0 провалено (55443 ms)
+Итого: 261 пройдено, 0 провалено (57614 ms)
 ```
 
-**Что сказать:** «249 тестов: 241 с этапов 0–6 и 8 новых. Новые проверяют
-журнал WAL, состояния транзакций, сохранение `COMMIT`, откат `ROLLBACK`,
-откат незафиксированного при сбое и очистку журнала на `CHECKPOINT`».
+**Что сказать:** «261 тест: 249 с этапов 0–7 и 12 новых. Новые проверяют
+менеджер блокировок (совместимость, таймаут, апгрейд, deadlock) и
+многопоточность базы (стресс, изоляция незафиксированной транзакции)».
 
 ---
 
@@ -254,18 +271,20 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 ```
 [ RUN      ] storage_stress.insert_100k_and_reopen
 [       OK ] storage_stress.insert_100k_and_reopen (2632 ms)
-Итого: 1 пройдено, 0 провалено, 248 пропущено (2632 ms)
+Итого: 1 пройдено, 0 провалено, 260 пропущено (2632 ms)
 ```
 
 Тест вставляет 100 000 строк, закрывает файл, открывает его снова и проверяет
 `COUNT(*) = 100000`. В Release-сборке это занимает около 2.6 секунды.
 
-Дополнительно можно показать тесты этапа 7:
+Дополнительно можно показать тесты этапа 7 и 8:
 
 ```bat
 build-mingw\minidb_tests.exe --filter=database_stage7
 build-mingw\minidb_tests.exe --filter=wal
 build-mingw\minidb_tests.exe --filter=transaction_manager
+build-mingw\minidb_tests.exe --filter=database_stage8
+build-mingw\minidb_tests.exe --filter=lock_manager
 ```
 
 ---
@@ -273,12 +292,12 @@ build-mingw\minidb_tests.exe --filter=transaction_manager
 ## 8. Строгая Release-сборка
 
 ```bat
-cmake -S . -B build-werror-stage7 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
-cmake --build build-werror-stage7 -j
-build-werror-stage7\minidb_tests.exe
+cmake -S . -B build-werror-stage8 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage8 -j
+build-werror-stage8\minidb_tests.exe
 ```
 
-Ожидаемо: сборка без предупреждений и `249 пройдено, 0 провалено`.
+Ожидаемо: сборка без предупреждений и `261 пройдено, 0 провалено`.
 
 **Что сказать:** «Флаг `MINIDB_WERROR=ON` превращает любое предупреждение
 компилятора в ошибку. Release-сборка проходит — код чистый».
@@ -288,18 +307,15 @@ build-werror-stage7\minidb_tests.exe
 ## 9. Порядок демонстрации на 3 минуты
 
 1. `--version` — 5 секунд: программа собирается и запускается.
-2. `-f tests\sql\stage7_demo.sql` — 40 секунд: `BEGIN`, `COMMIT`, `ROLLBACK`,
-   `CHECKPOINT`.
-3. `-f tests\sql\stage7_reopen.sql` — 15 секунд: **новый процесс** видит
-   зафиксированные данные.
-4. `-f tests\sql\stage7_crash.sql` + `stage7_reopen.sql` — 25 секунд:
-   восстановление после «сбоя» (незафиксированное откатывается).
-5. `data\stage7.mdb < tests\sql\stage7_repl_input.txt` — 25 секунд:
-   `BEGIN`/`ROLLBACK`/`CHECKPOINT` и `.stats`.
-6. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
-7. `scripts\test.bat` — 30 секунд: 249 тестов, все зелёные.
-8. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/storage-format.md` —
-   30 секунд.
+2. `-f tests\sql\stage8_demo.sql` — 30 секунд: транзакции `BEGIN`/`COMMIT`/`ROLLBACK`.
+3. `data\stage8.mdb < tests\sql\stage8_repl_input.txt` — 20 секунд: `.stats`
+   со счётчиками блокировок.
+4. `--filter=lock_manager` — 10 секунд: таймаут и обнаружение deadlock.
+5. `--filter=database_stage8` — 10 секунд: стресс из потоков и изоляция.
+6. `-f tests\sql\stage7_demo.sql` — 30 секунд: транзакции и WAL.
+7. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
+8. `scripts\test.bat` — 30 секунд: 261 тест, все зелёные.
+9. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/defense.md` — 30 секунд.
 
 Итого около 3 минут без спешки.
 
@@ -309,7 +325,8 @@ build-werror-stage7\minidb_tests.exe
 
 - Нет `RIGHT JOIN`/`FULL JOIN`, `UNION` и `COUNT(DISTINCT ...)`.
 - Нет cost-based оптимизатора и выбора порядка join по статистике.
-- Нет блокировок и многопользовательского режима: одна сессия за раз — этап 8.
+- Нет нескольких соединений: одна явная транзакция за раз; параллельно
+  безопасны автозафиксированные инструкции. Нет TCP-сервера и `SAVEPOINT`.
 - Подзапросы, `CAST` и `DATE/TIMESTAMP` пока не поддерживаются.
 - WAL пишется одним файлом и полностью очищается на `CHECKPOINT`/восстановлении;
   LSN в заголовке страницы и инкрементальный redo — возможное развитие.
