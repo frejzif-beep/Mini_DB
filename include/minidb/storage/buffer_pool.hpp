@@ -17,6 +17,8 @@
 
 namespace minidb {
 
+class WriteAheadLog;
+
 /// Кэш страниц с вытеснением Clock.
 class BufferPoolManager {
 public:
@@ -40,6 +42,15 @@ public:
 
     /// Убрать страницу из кэша и вернуть её в free list.
     [[nodiscard]] Status delete_page(std::uint32_t page_id);
+
+    /// Убрать страницу из кэша без записи на диск (откат транзакции).
+    [[nodiscard]] Status discard_page(std::uint32_t page_id);
+
+    /// Подключить журнал WAL (nullptr — выключить).
+    void attach_wal(WriteAheadLog* wal) noexcept { wal_ = wal; }
+
+    /// Задать текущую транзакцию (0 — нет активной).
+    void set_transaction(std::uint32_t txn_id) noexcept { txn_id_ = txn_id; }
 
     /// Размер пула в страницах.
     [[nodiscard]] std::size_t pool_size() const noexcept { return frames_.size(); }
@@ -68,6 +79,8 @@ private:
         bool valid = false;
         bool dirty = false;
         bool referenced = false;
+        std::vector<std::uint8_t> before_image;  ///< образ страницы до изменения (WAL)
+        bool before_valid = false;
     };
 
     /// Найти свободный/вытесняемый кадр.
@@ -78,10 +91,15 @@ private:
 
     DiskManager& disk_;
     std::vector<Frame> frames_;
+    /// Запомнить образ страницы «до» для WAL, если он ещё не запомнен.
+    void capture_before_image(Frame& frame);
+
     std::unordered_map<std::uint32_t, std::size_t> page_table_;
     std::size_t clock_hand_ = 0;
     std::uint64_t hits_ = 0;
     std::uint64_t misses_ = 0;
+    WriteAheadLog* wal_ = nullptr;
+    std::uint32_t txn_id_ = 0;
 };
 
 }  // namespace minidb

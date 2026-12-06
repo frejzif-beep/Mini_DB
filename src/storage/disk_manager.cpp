@@ -344,6 +344,42 @@ Status DiskManager::flush() {
     return Status::success();
 }
 
+/// Восстановить страницу из образа (recovery).
+Status DiskManager::restore_page(std::uint32_t page_id,
+                                 std::span<const std::uint8_t> bytes) {
+    if (bytes.size() != kPageSize) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "образ страницы для восстановления должен быть 4096 байт");
+    }
+    std::array<std::uint8_t, kPageSize> buffer{};
+    std::memcpy(buffer.data(), bytes.data(), kPageSize);
+    set_page_checksum(buffer);
+
+    const Status written = write_raw(page_id, buffer.data());
+    if (!written.ok()) {
+        return written;
+    }
+    if (page_id >= page_count_) {
+        page_count_ = page_id + 1;
+        header_dirty_ = true;
+    }
+    return Status::success();
+}
+
+/// Пересчитать `page_count` по размеру файла и записать заголовок.
+Status DiskManager::repair_header() {
+    std::error_code error;
+    const auto file_size = std::filesystem::file_size(path_, error);
+    if (!error && file_size >= kPageSize) {
+        const auto pages = static_cast<std::uint32_t>(file_size / kPageSize);
+        if (pages > page_count_) {
+            page_count_ = pages;
+        }
+    }
+    header_dirty_ = true;
+    return flush();
+}
+
 /// Задать корневую страницу каталога.
 Status DiskManager::set_catalog_root_page_id(std::uint32_t page_id) {
     if (catalog_root_ == page_id) {

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace minidb {
@@ -57,6 +58,13 @@ public:
 
     /// Голова списка свободных страниц.
     [[nodiscard]] std::uint32_t free_list_head() const noexcept { return free_list_head_; }
+
+    /// Восстановить страницу из образа (recovery); при необходимости расширяет файл.
+    [[nodiscard]] Status restore_page(std::uint32_t page_id,
+                                      std::span<const std::uint8_t> bytes);
+
+    /// Пересчитать `page_count` по размеру файла и записать заголовок.
+    [[nodiscard]] Status repair_header();
 
     /// Путь к файлу БД.
     [[nodiscard]] const std::string& path() const noexcept { return path_; }

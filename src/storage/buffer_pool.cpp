@@ -6,11 +6,23 @@
 
 #include "minidb/storage/buffer_pool.hpp"
 
+#include "minidb/txn/write_ahead_log.hpp"
+
 #include <cassert>
 #include <format>
+#include <span>
 #include <utility>
 
 namespace minidb {
+
+/// Запомнить образ страницы «до» для WAL, если он ещё не запомнен.
+void BufferPoolManager::capture_before_image(Frame& frame) {
+    if (wal_ == nullptr || txn_id_ == 0 || frame.before_valid) {
+        return;
+    }
+    frame.before_image.assign(frame.page.data(), frame.page.data() + kPageSize);
+    frame.before_valid = true;
+}
 
 /// Создать пул страниц.
 BufferPoolManager::BufferPoolManager(DiskManager& disk, std::size_t pool_size)
@@ -42,6 +54,17 @@ Result<std::size_t> BufferPoolManager::acquire_frame() {
                 frame.referenced = false;
             } else {
                 if (frame.dirty) {
+                    if (wal_ != nullptr && txn_id_ != 0 && frame.before_valid) {
+                        const Status logged = wal_->log_update(
+                            txn_id_, frame.page_id,
+                            std::span<const std::uint8_t>(frame.before_image.data(),
+                                                          frame.before_image.size()),
+                            std::span<const std::uint8_t>(frame.page.data(), kPageSize));
+                        if (!logged.ok()) {
+                            return logged;
+                        }
+                        frame.before_valid = false;
+                    }
                     const Status written = disk_.write_page(frame.page_id, frame.page);
                     if (!written.ok()) {
                         return written;
@@ -50,6 +73,8 @@ Result<std::size_t> BufferPoolManager::acquire_frame() {
                 page_table_.erase(frame.page_id);
                 frame.valid = false;
                 frame.dirty = false;
+                frame.before_valid = false;
+                frame.before_image.clear();
                 frame.page_id = kInvalidPageId;
                 const std::size_t index = clock_hand_;
                 clock_hand_ = (clock_hand_ + 1) % frame_count;
@@ -70,6 +95,7 @@ Result<Page*> BufferPoolManager::fetch_page(std::uint32_t page_id) {
         ++frame.pin_count;
         frame.referenced = true;
         ++hits_;
+        capture_before_image(frame);
         return &frame.page;
     }
 
@@ -90,6 +116,7 @@ Result<Page*> BufferPoolManager::fetch_page(std::uint32_t page_id) {
     frame.referenced = true;
     page_table_[page_id] = frame_index.value();
     ++misses_;
+    capture_before_image(frame);
     return &frame.page;
 }
 
@@ -114,6 +141,10 @@ Result<Page*> BufferPoolManager::new_page(std::uint32_t& page_id) {
     frame.dirty = true;
     frame.referenced = true;
     page_table_[page_id] = frame_index.value();
+    if (wal_ != nullptr && txn_id_ != 0) {
+        frame.before_image.assign(kPageSize, 0);
+        frame.before_valid = true;
+    }
     return &frame.page;
 }
 
@@ -134,6 +165,16 @@ Status BufferPoolManager::unpin_page(std::uint32_t page_id, bool dirty) {
     if (dirty) {
         frame.dirty = true;
     }
+    if (dirty && wal_ != nullptr && txn_id_ != 0 && frame.before_valid) {
+        const Status logged = wal_->log_update(
+            txn_id_, page_id,
+            std::span<const std::uint8_t>(frame.before_image.data(), frame.before_image.size()),
+            std::span<const std::uint8_t>(frame.page.data(), kPageSize));
+        if (!logged.ok()) {
+            return logged;
+        }
+        frame.before_valid = false;
+    }
     return Status::success();
 }
 
@@ -148,6 +189,12 @@ Status BufferPoolManager::flush_page(std::uint32_t page_id) {
     if (!frame.dirty) {
         return Status::success();
     }
+    if (wal_ != nullptr && txn_id_ != 0) {
+        const Status synced = wal_->sync();
+        if (!synced.ok()) {
+            return synced;
+        }
+    }
     const Status written = disk_.write_page(frame.page_id, frame.page);
     if (written.ok()) {
         frame.dirty = false;
@@ -157,6 +204,12 @@ Status BufferPoolManager::flush_page(std::uint32_t page_id) {
 
 /// Записать все грязные страницы.
 Status BufferPoolManager::flush_all() {
+    if (wal_ != nullptr && txn_id_ != 0) {
+        const Status synced = wal_->sync();
+        if (!synced.ok()) {
+            return synced;
+        }
+    }
     for (Frame& frame : frames_) {
         if (!frame.valid || !frame.dirty) {
             continue;
@@ -188,6 +241,30 @@ Status BufferPoolManager::delete_page(std::uint32_t page_id) {
         frame.page.zero();
     }
     return disk_.free_page(page_id);
+}
+
+/// Убрать страницу из кэша без записи на диск (откат транзакции).
+Status BufferPoolManager::discard_page(std::uint32_t page_id) {
+    std::size_t* index = find_frame(page_id);
+    if (index == nullptr) {
+        return Status::success();
+    }
+    Frame& frame = frames_[*index];
+    if (frame.pin_count > 0) {
+        return Status::error(StatusCode::BufferPoolFull,
+                             std::format("страница {} закреплена и не может быть отброшена",
+                                         page_id));
+    }
+    page_table_.erase(page_id);
+    frame.valid = false;
+    frame.dirty = false;
+    frame.pin_count = 0;
+    frame.referenced = false;
+    frame.before_valid = false;
+    frame.before_image.clear();
+    frame.page_id = kInvalidPageId;
+    frame.page.zero();
+    return Status::success();
 }
 
 /// Сколько грязных страниц.
