@@ -316,6 +316,9 @@ void Repl::print_stats() const {
         "Буферный пул:     {} стр., в кэше {}, грязных {}, hit rate {:.1f}%\n", stats.pool_size,
         stats.pages_in_cache, stats.dirty_pages, hit_rate);
     std::cout << std::format(
+        "Блокировки:       выдано {}, ожиданий {}, таймаутов {}, deadlock {}\n",
+        stats.lock_granted, stats.lock_waits, stats.lock_timeouts, stats.lock_deadlocks);
+    std::cout << std::format(
         "Последний запрос: {:.3f} c, страниц {}, строк {}\n", stats.last_query_seconds,
         stats.last_pages_read, stats.last_rows);
     if (!stats.last_plan.empty()) {
