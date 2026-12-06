@@ -58,6 +58,8 @@ const std::unordered_map<std::string_view, TokenType>& keywords() {
         {"GROUP", TokenType::Group},         {"HAVING", TokenType::Having},
         {"DROP", TokenType::Drop},           {"DESCRIBE", TokenType::Describe},
         {"INDEX", TokenType::Index},         {"SHOW", TokenType::Show},
+        {"BEGIN", TokenType::Begin},         {"COMMIT", TokenType::Commit},
+        {"ROLLBACK", TokenType::Rollback},   {"CHECKPOINT", TokenType::Checkpoint},
         {"INT", TokenType::TypeInt},         {"INTEGER", TokenType::TypeInt},
         {"BIGINT", TokenType::TypeBigInt},   {"DOUBLE", TokenType::TypeDouble},
         {"REAL", TokenType::TypeDouble},     {"BOOL", TokenType::TypeBool},

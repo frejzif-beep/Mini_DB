@@ -534,6 +534,41 @@ bool Repl::execute_statement_text(std::string_view statement) {
             print_ok("EXPLAIN", seconds);
             return true;
         }
+
+        case sql::StatementKind::Begin:
+        case sql::StatementKind::Commit:
+        case sql::StatementKind::Rollback: {
+            const auto kind = parsed_statement.kind();
+            const Status status = kind == sql::StatementKind::Begin
+                                      ? database_->begin_transaction()
+                                      : (kind == sql::StatementKind::Commit
+                                             ? database_->commit_transaction()
+                                             : database_->rollback_transaction());
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!status.ok()) {
+                print_error(status);
+                return false;
+            }
+            const char* label = kind == sql::StatementKind::Begin
+                                    ? "BEGIN"
+                                    : (kind == sql::StatementKind::Commit ? "COMMIT"
+                                                                          : "ROLLBACK");
+            print_ok(label, seconds);
+            return true;
+        }
+
+        case sql::StatementKind::Checkpoint: {
+            const Status status = database_->checkpoint();
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!status.ok()) {
+                print_error(status);
+                return false;
+            }
+            print_ok("CHECKPOINT", seconds);
+            return true;
+        }
     }
 
     print_error(Status::error(StatusCode::NotImplemented, "неизвестный вид инструкции"));

@@ -66,6 +66,10 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::DescKeyword: return "DescKeyword";
         case TokenType::Index: return "Index";
         case TokenType::Show: return "Show";
+        case TokenType::Begin: return "Begin";
+        case TokenType::Commit: return "Commit";
+        case TokenType::Rollback: return "Rollback";
+        case TokenType::Checkpoint: return "Checkpoint";
         case TokenType::TypeInt: return "TypeInt";
         case TokenType::TypeBigInt: return "TypeBigInt";
         case TokenType::TypeDouble: return "TypeDouble";

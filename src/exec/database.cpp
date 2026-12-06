@@ -17,6 +17,7 @@
 #include "minidb/index/bplus_tree.hpp"
 #include "minidb/storage/slotted_page.hpp"
 #include "minidb/storage/tuple_codec.hpp"
+#include "minidb/txn/write_ahead_log.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -699,6 +700,11 @@ Result<std::unique_ptr<Database>> Database::open(const std::string& path, bool c
 
     std::unique_ptr<Database> database(
         new Database(std::move(disk).value(), buffer_pool_bytes));
+    const Status recovered = database->recover_from_wal();
+    if (!recovered.ok()) {
+        return recovered;
+    }
+    database->buffer_pool_->attach_wal(database->wal_.get());
     const Status initialized = database->initialize_catalog();
     if (!initialized.ok()) {
         return initialized;
@@ -708,6 +714,11 @@ Result<std::unique_ptr<Database>> Database::open(const std::string& path, bool c
 
 /// Закрыть БД: сохранить каталог и сбросить страницы.
 Database::~Database() {
+    if (txn_.active()) {
+        // Активная транзакция при закрытии = имитация сбоя: страницы не
+        // сбрасываются, журнал WAL остаётся для восстановления при старте.
+        return;
+    }
     if (catalog_dirty_) {
         const Status saved = save_catalog();
         if (!saved.ok()) {
@@ -870,6 +881,207 @@ Status Database::save_catalog() {
     return disk_->flush();
 }
 
+/// Путь к файлу журнала WAL.
+std::string Database::wal_path() const {
+    return disk_->path() + ".wal";
+}
+
+/// Сбросить страницы и заголовок на диск без сохранения каталога.
+Status Database::flush_pages() {
+    const Status flushed = buffer_pool_->flush_all();
+    if (!flushed.ok()) {
+        return flushed;
+    }
+    return disk_->flush();
+}
+
+/// Восстановить БД по журналу WAL при открытии.
+Status Database::recover_from_wal() {
+    auto opened = WriteAheadLog::open(wal_path(), false);
+    if (!opened.ok()) {
+        return opened.status();
+    }
+    wal_ = std::move(opened).value();
+
+    auto records = wal_->read_all();
+    if (!records.ok()) {
+        return records.status();
+    }
+    const std::vector<WalRecord>& list = records.value();
+    if (list.empty()) {
+        return Status::success();
+    }
+
+    std::unordered_set<std::uint32_t> begun;
+    std::unordered_set<std::uint32_t> committed;
+    for (const WalRecord& record : list) {
+        if (record.type == WalRecordType::Begin) {
+            begun.insert(record.txn_id);
+        } else if (record.type == WalRecordType::Commit) {
+            committed.insert(record.txn_id);
+        }
+    }
+
+    // Redo зафиксированных транзакций: применить образы «после».
+    for (const WalRecord& record : list) {
+        if (record.type != WalRecordType::PageUpdate) {
+            continue;
+        }
+        if (committed.find(record.txn_id) == committed.end()) {
+            continue;
+        }
+        const Status restored = disk_->restore_page(record.page_id, record.after);
+        if (!restored.ok()) {
+            return restored;
+        }
+    }
+
+    // Undo незафиксированных транзакций: вернуть образы «до» в обратном порядке.
+    for (auto it = list.rbegin(); it != list.rend(); ++it) {
+        if (it->type != WalRecordType::PageUpdate) {
+            continue;
+        }
+        if (begun.find(it->txn_id) == begun.end() ||
+            committed.find(it->txn_id) != committed.end()) {
+            continue;
+        }
+        const Status restored = disk_->restore_page(it->page_id, it->before);
+        if (!restored.ok()) {
+            return restored;
+        }
+    }
+
+    const Status repaired = disk_->repair_header();
+    if (!repaired.ok()) {
+        return repaired;
+    }
+    return wal_->reset();
+}
+
+/// Начать транзакцию.
+Status Database::begin_transaction() {
+    auto begun = txn_.begin();
+    if (!begun.ok()) {
+        return begun.status();
+    }
+    if (wal_ == nullptr) {
+        auto opened = WriteAheadLog::open(wal_path(), true);
+        if (!opened.ok()) {
+            (void)txn_.rollback();
+            return opened.status();
+        }
+        wal_ = std::move(opened).value();
+        buffer_pool_->attach_wal(wal_.get());
+    }
+    const std::uint32_t txn_id = begun.value();
+    const Status logged = wal_->log_begin(txn_id);
+    if (!logged.ok()) {
+        (void)txn_.rollback();
+        return logged;
+    }
+    const Status synced = wal_->sync();
+    if (!synced.ok()) {
+        (void)txn_.rollback();
+        return synced;
+    }
+    buffer_pool_->set_transaction(txn_id);
+    return Status::success();
+}
+
+/// Зафиксировать транзакцию.
+Status Database::commit_transaction() {
+    if (!txn_.active()) {
+        return Status::error(StatusCode::NoActiveTransaction, "нет активной транзакции");
+    }
+    if (catalog_dirty_) {
+        const Status saved = save_catalog();
+        if (!saved.ok()) {
+            return saved;
+        }
+    }
+
+    const std::uint32_t txn_id = txn_.current_id();
+    const Status logged = wal_->log_commit(txn_id);
+    if (!logged.ok()) {
+        return logged;
+    }
+    const Status synced = wal_->sync();
+    if (!synced.ok()) {
+        return synced;
+    }
+
+    const Status flushed = flush_pages();
+    if (!flushed.ok()) {
+        return flushed;
+    }
+    const Status cleared = wal_->reset();
+    if (!cleared.ok()) {
+        return cleared;
+    }
+    buffer_pool_->set_transaction(0);
+    return txn_.commit();
+}
+
+/// Откатить транзакцию.
+Status Database::rollback_transaction() {
+    if (!txn_.active()) {
+        return Status::error(StatusCode::NoActiveTransaction, "нет активной транзакции");
+    }
+    const std::uint32_t txn_id = txn_.current_id();
+
+    auto records = wal_->read_all();
+    if (!records.ok()) {
+        return records.status();
+    }
+    std::vector<std::uint32_t> touched;
+    for (auto it = records.value().rbegin(); it != records.value().rend(); ++it) {
+        if (it->type != WalRecordType::PageUpdate || it->txn_id != txn_id) {
+            continue;
+        }
+        const Status restored = disk_->restore_page(it->page_id, it->before);
+        if (!restored.ok()) {
+            return restored;
+        }
+        touched.push_back(it->page_id);
+    }
+    for (const std::uint32_t page_id : touched) {
+        (void)buffer_pool_->discard_page(page_id);
+    }
+
+    const Status repaired = disk_->repair_header();
+    if (!repaired.ok()) {
+        return repaired;
+    }
+    const Status cleared = wal_->reset();
+    if (!cleared.ok()) {
+        return cleared;
+    }
+    buffer_pool_->set_transaction(0);
+    return txn_.rollback();
+}
+
+/// Сбросить страницы и очистить журнал.
+Status Database::checkpoint() {
+    if (txn_.active()) {
+        return Status::error(StatusCode::TransactionAlreadyActive,
+                             "CHECKPOINT внутри транзакции не поддерживается");
+    }
+    if (catalog_dirty_) {
+        const Status saved = save_catalog();
+        if (!saved.ok()) {
+            return saved;
+        }
+    }
+    const Status flushed = flush_pages();
+    if (!flushed.ok()) {
+        return flushed;
+    }
+    if (wal_ != nullptr) {
+        return wal_->reset();
+    }
+    return Status::success();
+}
+
 /// Сбросить всё на диск.
 Status Database::flush() {
     if (catalog_dirty_) {
@@ -912,6 +1124,10 @@ void Database::record_query(double seconds, std::uint32_t pages_read, std::uint6
 
 /// Выполнить DDL.
 Result<exec::DdlResult> Database::execute_ddl(const sql::Statement& statement) {
+    if (txn_.active() && statement.kind() != sql::StatementKind::DescribeTable) {
+        return Status::error(StatusCode::NotImplemented,
+                             "DDL внутри транзакции не поддерживается");
+    }
     if (statement.kind() == sql::StatementKind::CreateIndex) {
         const auto& create = static_cast<const sql::CreateIndexStmt&>(statement);
         auto table = catalog_.find_table(create.table);
@@ -1446,6 +1662,12 @@ Result<exec::InsertResult> Database::execute_insert(const sql::InsertStmt& state
         catalog_dirty_ = true;
     }
 
+    if (!txn_.active()) {
+        const Status flushed = flush_pages();
+        if (!flushed.ok()) {
+            return flushed;
+        }
+    }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     record_query(seconds, 0, inserted, std::format("Insert {} ({})", name, inserted));
@@ -2203,6 +2425,12 @@ Result<exec::UpdateResult> Database::execute_update(const sql::UpdateStmt& state
     }
 
     const std::size_t updated = pending.size();
+    if (!txn_.active()) {
+        const Status flushed = flush_pages();
+        if (!flushed.ok()) {
+            return flushed;
+        }
+    }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     record_query(seconds, scan.value().pages_read, updated,
@@ -2268,6 +2496,12 @@ Result<exec::DeleteResult> Database::execute_delete(const sql::DeleteStmt& state
     }
 
     const std::size_t removed = targets.size();
+    if (!txn_.active()) {
+        const Status flushed = flush_pages();
+        if (!flushed.ok()) {
+            return flushed;
+        }
+    }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     record_query(seconds, scan.value().pages_read, removed,
@@ -2515,6 +2749,14 @@ Result<std::string> Database::explain(const sql::Statement& statement) {
             return std::string{"DDL DROP INDEX\n"};
         case sql::StatementKind::DescribeTable:
             return std::string{"DDL DESCRIBE\n"};
+        case sql::StatementKind::Begin:
+            return std::string{"Transaction BEGIN\n"};
+        case sql::StatementKind::Commit:
+            return std::string{"Transaction COMMIT\n"};
+        case sql::StatementKind::Rollback:
+            return std::string{"Transaction ROLLBACK\n"};
+        case sql::StatementKind::Checkpoint:
+            return std::string{"CHECKPOINT\n"};
         case sql::StatementKind::Explain: {
             const auto& explain_statement = static_cast<const sql::ExplainStmt&>(statement);
             if (explain_statement.statement == nullptr) {

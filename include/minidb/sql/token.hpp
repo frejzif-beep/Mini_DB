@@ -83,6 +83,10 @@ enum class TokenType : std::uint8_t {
     DescKeyword,
     Index,
     Show,
+    Begin,
+    Commit,
+    Rollback,
+    Checkpoint,
 
     // Типы данных
     TypeInt,

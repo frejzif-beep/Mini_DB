@@ -14,6 +14,7 @@
 #include "minidb/storage/buffer_pool.hpp"
 #include "minidb/storage/disk_manager.hpp"
 #include "minidb/storage/table_heap.hpp"
+#include "minidb/txn/transaction_manager.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,8 @@
 #include <unordered_map>
 
 namespace minidb {
+
+class WriteAheadLog;
 
 /// Открытая база данных MiniDB.
 class Database {
@@ -63,6 +66,24 @@ public:
 
     /// Построить упрощённый план выполнения для EXPLAIN.
     [[nodiscard]] Result<std::string> explain(const sql::Statement& statement);
+
+    /// Начать транзакцию (BEGIN).
+    [[nodiscard]] Status begin_transaction();
+
+    /// Зафиксировать транзакцию (COMMIT).
+    [[nodiscard]] Status commit_transaction();
+
+    /// Откатить транзакцию (ROLLBACK).
+    [[nodiscard]] Status rollback_transaction();
+
+    /// Сбросить страницы и очистить журнал (CHECKPOINT).
+    [[nodiscard]] Status checkpoint();
+
+    /// Есть ли активная транзакция.
+    [[nodiscard]] bool transaction_active() const noexcept { return txn_.active(); }
+
+    /// Состояние транзакции.
+    [[nodiscard]] TransactionState transaction_state() const noexcept { return txn_.state(); }
 
     /// Число живых строк таблицы.
     [[nodiscard]] Result<std::uint64_t> row_count(std::string_view table) const;
@@ -132,11 +153,22 @@ private:
     void record_query(double seconds, std::uint32_t pages_read, std::uint64_t rows,
                       std::string plan);
 
+    /// Восстановить БД по журналу WAL при открытии.
+    [[nodiscard]] Status recover_from_wal();
+
+    /// Сбросить страницы и заголовок на диск без сохранения каталога.
+    [[nodiscard]] Status flush_pages();
+
+    /// Путь к файлу журнала WAL.
+    [[nodiscard]] std::string wal_path() const;
+
     std::unique_ptr<DiskManager> disk_;
     std::unique_ptr<BufferPoolManager> buffer_pool_;
+    std::unique_ptr<WriteAheadLog> wal_;
     Catalog catalog_;
     std::unordered_map<std::string, std::unique_ptr<TableHeap>> heaps_;
     bool catalog_dirty_ = false;
+    TransactionManager txn_;
     double last_query_seconds_ = 0.0;
     std::uint32_t last_pages_read_ = 0;
     std::uint64_t last_rows_ = 0;

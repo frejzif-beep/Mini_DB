@@ -67,8 +67,8 @@ Result<StatementPtr> Parser::parse_statement() {
     if (first.type == TokenType::End) {
         return error_at(
             first,
-            "пустой запрос: ожидалось CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE "
-            "или EXPLAIN");
+            "пустой запрос: ожидалось CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE, "
+            "EXPLAIN, BEGIN, COMMIT, ROLLBACK или CHECKPOINT");
     }
 
     if (match(TokenType::Create)) {
@@ -148,8 +148,46 @@ Result<StatementPtr> Parser::parse_statement() {
         return result;
     }
 
+    if (match(TokenType::Begin)) {
+        auto statement = std::make_unique<BeginStmt>();
+        statement->pos = first.pos;
+        auto semicolon = expect(TokenType::Semicolon, "';' после BEGIN");
+        if (!semicolon.ok()) {
+            return semicolon.status();
+        }
+        return StatementPtr(std::move(statement));
+    }
+    if (match(TokenType::Commit)) {
+        auto statement = std::make_unique<CommitStmt>();
+        statement->pos = first.pos;
+        auto semicolon = expect(TokenType::Semicolon, "';' после COMMIT");
+        if (!semicolon.ok()) {
+            return semicolon.status();
+        }
+        return StatementPtr(std::move(statement));
+    }
+    if (match(TokenType::Rollback)) {
+        auto statement = std::make_unique<RollbackStmt>();
+        statement->pos = first.pos;
+        auto semicolon = expect(TokenType::Semicolon, "';' после ROLLBACK");
+        if (!semicolon.ok()) {
+            return semicolon.status();
+        }
+        return StatementPtr(std::move(statement));
+    }
+    if (match(TokenType::Checkpoint)) {
+        auto statement = std::make_unique<CheckpointStmt>();
+        statement->pos = first.pos;
+        auto semicolon = expect(TokenType::Semicolon, "';' после CHECKPOINT");
+        if (!semicolon.ok()) {
+            return semicolon.status();
+        }
+        return StatementPtr(std::move(statement));
+    }
+
     return unexpected(first,
-                      "CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE или EXPLAIN");
+                      "CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE, EXPLAIN, "
+                      "BEGIN, COMMIT, ROLLBACK или CHECKPOINT");
 }
 
 /// Разобрать CREATE TABLE.

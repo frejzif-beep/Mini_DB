@@ -111,6 +111,10 @@ Result<DdlResult> execute_ddl(Catalog& catalog, const sql::Statement& statement)
         case sql::StatementKind::Update:
         case sql::StatementKind::Delete:
         case sql::StatementKind::Explain:
+        case sql::StatementKind::Begin:
+        case sql::StatementKind::Commit:
+        case sql::StatementKind::Rollback:
+        case sql::StatementKind::Checkpoint:
             break;
     }
 

@@ -243,6 +243,10 @@ enum class StatementKind : std::uint8_t {
     Update,
     Delete,
     Explain,
+    Begin,
+    Commit,
+    Rollback,
+    Checkpoint,
 };
 
 /// Базовый узел инструкции.
@@ -371,6 +375,32 @@ struct ExplainStmt final : Statement {
     [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Explain; }
 
     StatementPtr statement;
+};
+
+/// `BEGIN` — начать транзакцию.
+struct BeginStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Begin; }
+};
+
+/// `COMMIT` — зафиксировать транзакцию.
+struct CommitStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Commit; }
+};
+
+/// `ROLLBACK` — откатить транзакцию.
+struct RollbackStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Rollback; }
+};
+
+/// `CHECKPOINT` — сбросить страницы и очистить WAL.
+struct CheckpointStmt final : Statement {
+    /// Вид инструкции.
+    [[nodiscard]] StatementKind kind() const noexcept override {
+        return StatementKind::Checkpoint;
+    }
 };
 
 }  // namespace minidb::sql
