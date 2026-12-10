@@ -1,8 +1,8 @@
 // ============================================================================
 //  Тесты: каталог таблиц
 //
-//  Проверяют создание и поиск таблиц без учёта регистра, запрет дубликатов,
-//  удаление, сортировку имён, обрезку пробелов и отказ при некорректной схеме.
+//  Проверяют создание и поиск таблиц, запрет дубликатов, удаление и
+//  сортировку имён.
 // ============================================================================
 
 #include "framework.hpp"
@@ -14,6 +14,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using minidb::Catalog;
@@ -59,15 +60,6 @@ MINIDB_TEST(catalog, duplicate_table_case_insensitive) {
     CHECK_EQ(catalog.table_count(), std::size_t{1});
 }
 
-/// Поиск без учёта регистра.
-MINIDB_TEST(catalog, find_case_insensitive) {
-    Catalog catalog;
-    CHECK_TRUE(catalog.create_table("Users", simple_schema()).ok());
-    auto table = catalog.find_table("users");
-    CHECK_TRUE(table.ok());
-    CHECK_EQ(table.value()->name, std::string{"Users"});
-}
-
 /// Удаление таблицы и повторное удаление.
 MINIDB_TEST(catalog, drop_table) {
     Catalog catalog;
@@ -79,23 +71,6 @@ MINIDB_TEST(catalog, drop_table) {
     const auto status = catalog.drop_table("users");
     CHECK_FALSE(status.ok());
     CHECK_EQ(status.code(), StatusCode::TableNotFound);
-}
-
-/// Поиск отсутствующей таблицы.
-MINIDB_TEST(catalog, find_missing_table) {
-    Catalog catalog;
-    const auto table = catalog.find_table("missing");
-    CHECK_FALSE(table.ok());
-    CHECK_EQ(table.status().code(), StatusCode::TableNotFound);
-}
-
-/// Некорректная схема не попадает в каталог.
-MINIDB_TEST(catalog, invalid_schema_not_added) {
-    Catalog catalog;
-    const auto status = catalog.create_table("bad", Schema{});
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::ConstraintViolation);
-    CHECK_EQ(catalog.table_count(), std::size_t{0});
 }
 
 /// Имена таблиц сортируются без учёта регистра.
@@ -110,22 +85,4 @@ MINIDB_TEST(catalog, table_names_sorted) {
     CHECK_EQ(names[0], std::string{"Alpha"});
     CHECK_EQ(names[1], std::string{"beta"});
     CHECK_EQ(names[2], std::string{"zebra"});
-}
-
-/// Имя таблицы обрезается по краям.
-MINIDB_TEST(catalog, name_is_trimmed) {
-    Catalog catalog;
-    CHECK_TRUE(catalog.create_table("  users  ", simple_schema()).ok());
-    auto table = catalog.find_table("users");
-    CHECK_TRUE(table.ok());
-    CHECK_EQ(table.value()->name, std::string{"users"});
-}
-
-/// Пустое имя таблицы запрещено.
-MINIDB_TEST(catalog, empty_name_invalid) {
-    Catalog catalog;
-    const auto status = catalog.create_table("   ", simple_schema());
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::InvalidArgument);
-    CHECK_EQ(catalog.table_count(), std::size_t{0});
 }

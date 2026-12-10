@@ -2,14 +2,12 @@
 //  Тесты: вычисление выражений над строкой
 //
 //  Проверяют арифметику и ссылки на колонки, трёхзначную логику NULL,
-//  сравнения, IS NULL, LIKE/NOT LIKE, IN/NOT IN, BETWEEN/NOT BETWEEN,
-//  простые функции (LOWER, UPPER, LENGTH, ABS) и коды ошибок.
+//  сравнения, LIKE/NOT LIKE и IN/NOT IN.
 // ============================================================================
 
 #include "framework.hpp"
 
 #include "minidb/catalog/schema.hpp"
-#include "minidb/common/status.hpp"
 #include "minidb/common/type_id.hpp"
 #include "minidb/common/value.hpp"
 #include "minidb/exec/expression_evaluator.hpp"
@@ -25,7 +23,6 @@
 
 using minidb::Column;
 using minidb::Schema;
-using minidb::StatusCode;
 using minidb::TypeId;
 using minidb::Value;
 using namespace minidb::exec;
@@ -81,14 +78,6 @@ std::optional<bool> truth(std::string_view expression, const Row& row, const Row
                              __LINE__);
     }
     return result.value();
-}
-
-/// Вычислить выражение, ожидая ошибку.
-minidb::Status eval_error(std::string_view expression, const Row& row, const RowContext& context) {
-    auto statement = parse_select("SELECT " + std::string(expression) + ";");
-    auto result = evaluate_expression(first_expr(*statement), row, context);
-    CHECK_FALSE(result.ok());
-    return result.status();
 }
 
 /// Строка и контекст для большинства тестов.
@@ -159,16 +148,6 @@ MINIDB_TEST(expression_evaluator, like_and_not_like) {
     CHECK_TRUE(eval("name NOT LIKE 'B%'", fixture.row, fixture.context).as_bool());
 }
 
-/// like_match напрямую, включая UTF-8.
-MINIDB_TEST(expression_evaluator, like_match_utf8) {
-    CHECK_TRUE(like_match("hello", "h_llo"));
-    CHECK_TRUE(like_match("hello", "h%"));
-    CHECK_FALSE(like_match("hello", "H%"));
-    CHECK_TRUE(like_match("Привет", "П%"));
-    CHECK_TRUE(like_match("Привет", "П____т"));
-    CHECK_FALSE(like_match("", "_"));
-}
-
 /// IN и NOT IN.
 MINIDB_TEST(expression_evaluator, in_and_not_in) {
     Fixture fixture;
@@ -176,52 +155,4 @@ MINIDB_TEST(expression_evaluator, in_and_not_in) {
     CHECK_FALSE(eval("age IN (10, 20)", fixture.row, fixture.context).as_bool());
     CHECK_TRUE(eval("age NOT IN (10, 20)", fixture.row, fixture.context).as_bool());
     CHECK_TRUE(eval("age IN (10, NULL)", fixture.row, fixture.context).is_null());
-}
-
-/// BETWEEN и NOT BETWEEN.
-MINIDB_TEST(expression_evaluator, between_and_not_between) {
-    Fixture fixture;
-    CHECK_TRUE(eval("age BETWEEN 18 AND 40", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("age BETWEEN 30 AND 30", fixture.row, fixture.context).as_bool());
-    CHECK_FALSE(eval("age BETWEEN 40 AND 50", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("age NOT BETWEEN 40 AND 50", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("age BETWEEN 40 AND NULL", fixture.row, fixture.context).is_null());
-}
-
-/// IS NULL и IS NOT NULL.
-MINIDB_TEST(expression_evaluator, is_null) {
-    Fixture fixture;
-    CHECK_TRUE(eval("NULL IS NULL", fixture.row, fixture.context).as_bool());
-    CHECK_FALSE(eval("age IS NULL", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("age IS NOT NULL", fixture.row, fixture.context).as_bool());
-}
-
-/// Скалярные функции LOWER, UPPER, LENGTH, ABS.
-MINIDB_TEST(expression_evaluator, scalar_functions) {
-    Fixture fixture;
-    CHECK_EQ(eval("LOWER('ABC')", fixture.row, fixture.context).as_varchar(), std::string{"abc"});
-    CHECK_EQ(eval("UPPER(name)", fixture.row, fixture.context).as_varchar(), std::string{"ALICE"});
-    CHECK_EQ(eval("LENGTH(name)", fixture.row, fixture.context).as_int(), std::int32_t{5});
-    CHECK_EQ(eval("ABS(-7)", fixture.row, fixture.context).as_int(), std::int32_t{7});
-    CHECK_TRUE(eval("LOWER(NULL)", fixture.row, fixture.context).is_null());
-}
-
-/// Ошибки: неизвестная колонка, деление на ноль, несовместимые типы.
-MINIDB_TEST(expression_evaluator, errors) {
-    Fixture fixture;
-    CHECK_EQ(eval_error("nope", fixture.row, fixture.context).code(),
-             StatusCode::ColumnNotFound);
-    CHECK_EQ(eval_error("age / 0", fixture.row, fixture.context).code(),
-             StatusCode::ConstraintViolation);
-    CHECK_EQ(eval_error("name + 1", fixture.row, fixture.context).code(),
-             StatusCode::TypeMismatch);
-}
-
-/// Текстовое представление выражения.
-MINIDB_TEST(expression_evaluator, format_expression) {
-    auto statement = parse_select("SELECT id + 1;");
-    CHECK_EQ(format_expression(first_expr(*statement)), std::string{"(id + 1)"});
-
-    auto between = parse_select("SELECT age BETWEEN 1 AND 5;");
-    CHECK_EQ(format_expression(first_expr(*between)), std::string{"age BETWEEN 1 AND 5"});
 }

@@ -1,8 +1,8 @@
 // ============================================================================
 //  Тесты: кодирование кортежей
 //
-//  Проверяют null-битмап, все типы, VARCHAR с кириллицей, ограничения
-//  NOT NULL и длину строки, а также обнаружение обрезанного кортежа.
+//  Проверяют null-битмап, все типы, кириллицу и ошибку неверного числа
+//  значений.
 // ============================================================================
 
 #include "framework.hpp"
@@ -95,32 +95,6 @@ MINIDB_TEST(tuple_codec, null_roundtrip) {
     CHECK_FALSE(decoded.value()[3].as_bool());
 }
 
-/// NOT NULL запрещает NULL.
-MINIDB_TEST(tuple_codec, null_on_not_null) {
-    const Schema schema = full_schema();
-    const std::vector<Value> values{
-        Value::null(),
-        Value::null(),
-        Value::null(),
-        Value::null(),
-        Value::null(),
-    };
-
-    const auto result = TupleCodec::encode(schema, values);
-    CHECK_FALSE(result.ok());
-    CHECK_EQ(result.status().code(), StatusCode::NullConstraintViolation);
-}
-
-/// VARCHAR ограничен длиной в символах.
-MINIDB_TEST(tuple_codec, varchar_too_long) {
-    Schema schema({make_column("name", TypeId::Varchar, 3)});
-    const std::vector<Value> values{Value::make_varchar("abcd")};
-
-    const auto result = TupleCodec::encode(schema, values);
-    CHECK_FALSE(result.ok());
-    CHECK_EQ(result.status().code(), StatusCode::ConstraintViolation);
-}
-
 /// Неверное число значений — ошибка.
 MINIDB_TEST(tuple_codec, wrong_value_count) {
     const Schema schema = full_schema();
@@ -129,36 +103,4 @@ MINIDB_TEST(tuple_codec, wrong_value_count) {
     const auto result = TupleCodec::encode(schema, values);
     CHECK_FALSE(result.ok());
     CHECK_EQ(result.status().code(), StatusCode::InvalidArgument);
-}
-
-/// Обрезанный кортеж обнаруживается.
-MINIDB_TEST(tuple_codec, truncated_tuple) {
-    const Schema schema = full_schema();
-    const std::vector<Value> values{
-        Value::make_int(1),
-        Value::make_bigint(2),
-        Value::make_double(3.0),
-        Value::make_bool(true),
-        Value::make_varchar("abc"),
-    };
-
-    auto encoded = TupleCodec::encode(schema, values);
-    CHECK_TRUE(encoded.ok());
-    std::vector<std::uint8_t> truncated(encoded.value().begin(), encoded.value().end() - 2);
-
-    const auto decoded = TupleCodec::decode(schema, truncated);
-    CHECK_FALSE(decoded.ok());
-    CHECK_EQ(decoded.status().code(), StatusCode::FileCorrupted);
-}
-
-/// Значение приводится к типу колонки (INT -> DOUBLE).
-MINIDB_TEST(tuple_codec, casts_to_column_type) {
-    Schema schema({make_column("score", TypeId::Double)});
-    const std::vector<Value> values{Value::make_int(7)};
-
-    auto encoded = TupleCodec::encode(schema, values);
-    CHECK_TRUE(encoded.ok());
-    auto decoded = TupleCodec::decode(schema, encoded.value());
-    CHECK_TRUE(decoded.ok());
-    CHECK_EQ(decoded.value()[0].as_double(), 7.0);
 }

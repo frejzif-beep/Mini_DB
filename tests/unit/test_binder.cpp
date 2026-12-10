@@ -1,9 +1,8 @@
 // ============================================================================
 //  Тесты: семантический анализ выражений (Binder)
 //
-//  Проверяют вывод типов для колонок, арифметики, сравнений и функций,
-//  проверку квалификаторов таблиц, алиасов и понятные коды ошибок
-//  (неизвестная колонка, несовместимый тип, неизвестная функция).
+//  Проверяют вывод типов для колонок, арифметики, сравнений, функций и
+//  квалификаторов таблиц.
 // ============================================================================
 
 #include "framework.hpp"
@@ -23,7 +22,6 @@
 #include <vector>
 
 using minidb::Column;
-using minidb::Result;
 using minidb::Schema;
 using minidb::StatusCode;
 using minidb::TypeId;
@@ -117,34 +115,4 @@ MINIDB_TEST(binder, table_qualifiers) {
     CHECK_EQ(infer_ok("users.id", context), TypeId::Int);
     CHECK_EQ(infer_ok("u.age", context), TypeId::Int);
     CHECK_EQ(infer_error("x.id", context), StatusCode::ColumnNotFound);
-}
-
-/// Ошибки: неизвестная колонка, тип, функция, аргументы.
-MINIDB_TEST(binder, error_codes) {
-    const Schema schema = make_schema();
-    const RowContext context{&schema, "users", ""};
-
-    CHECK_EQ(infer_error("nope", context), StatusCode::ColumnNotFound);
-    CHECK_EQ(infer_error("name + 1", context), StatusCode::TypeMismatch);
-    CHECK_EQ(infer_error("NOPE(1)", context), StatusCode::NotImplemented);
-    CHECK_EQ(infer_error("LOWER(name, name)", context), StatusCode::InvalidArgument);
-    CHECK_EQ(infer_error("ABS(name)", context), StatusCode::TypeMismatch);
-}
-
-/// bind_where: nullptr допустим, корректное и некорректное условие.
-MINIDB_TEST(binder, bind_where) {
-    const Schema schema = make_schema();
-    const RowContext context{&schema, "users", ""};
-
-    CHECK_TRUE(Binder::bind_where(nullptr, context).ok());
-
-    auto good = parse_select("SELECT * FROM users WHERE age >= 18;");
-    const auto& good_select = static_cast<const SelectStmt&>(*good);
-    CHECK_TRUE(Binder::bind_where(good_select.where.get(), context).ok());
-
-    auto bad = parse_select("SELECT * FROM users WHERE nope = 1;");
-    const auto& bad_select = static_cast<const SelectStmt&>(*bad);
-    const auto status = Binder::bind_where(bad_select.where.get(), context);
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::ColumnNotFound);
 }

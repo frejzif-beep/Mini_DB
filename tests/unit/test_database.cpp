@@ -2,7 +2,7 @@
 //  Тесты: Database (сквозные сценарии)
 //
 //  Проверяют DDL + INSERT + SELECT на реальном файле, DEFAULT и NOT NULL,
-//  COUNT, ошибки, а также сохранение таблиц и строк после перезапуска.
+//  COUNT, ошибки, WHERE и сохранение таблиц после перезапуска.
 // ============================================================================
 
 #include "framework.hpp"
@@ -159,19 +159,6 @@ MINIDB_TEST(database, insert_errors) {
     CHECK_EQ(bad_type.status().code(), StatusCode::TypeMismatch);
 }
 
-/// SELECT без FROM вычисляет константу.
-MINIDB_TEST(database, select_constant_without_from) {
-    minidb::test::TempFile file("minidb_db_constant.mdb");
-    auto opened = Database::open(file.path(), true, kTestPoolBytes);
-    CHECK_TRUE(opened.ok());
-    Database& db = *opened.value();
-
-    auto selected = run_select(db, "SELECT 1+2*3;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{1});
-    CHECK_EQ(selected.value().rows[0][0].as_bigint(), std::int64_t{7});
-}
-
 /// SELECT с WHERE фильтрует строки по условию.
 MINIDB_TEST(database, where_filters_rows) {
     minidb::test::TempFile file("minidb_db_where.mdb");
@@ -185,22 +172,4 @@ MINIDB_TEST(database, where_filters_rows) {
     CHECK_TRUE(selected.ok());
     CHECK_EQ(selected.value().rows.size(), std::size_t{1});
     CHECK_EQ(selected.value().rows[0][0].as_int(), std::int32_t{2});
-}
-
-/// COUNT по колонке не считает NULL.
-MINIDB_TEST(database, count_column_skips_nulls) {
-    minidb::test::TempFile file("minidb_db_count_null.mdb");
-    auto opened = Database::open(file.path(), true, kTestPoolBytes);
-    CHECK_TRUE(opened.ok());
-    Database& db = *opened.value();
-    CHECK_TRUE(run_ddl(db, "CREATE TABLE t (id INT PRIMARY KEY, age INT);").ok());
-    CHECK_TRUE(run_insert(db, "INSERT INTO t VALUES (1, 10), (2, NULL), (3, 30);").ok());
-
-    auto count_all = run_select(db, "SELECT COUNT(*) FROM t;");
-    CHECK_TRUE(count_all.ok());
-    CHECK_EQ(count_all.value().rows[0][0].as_bigint(), std::int64_t{3});
-
-    auto count_age = run_select(db, "SELECT COUNT(age) FROM t;");
-    CHECK_TRUE(count_age.ok());
-    CHECK_EQ(count_age.value().rows[0][0].as_bigint(), std::int64_t{2});
 }

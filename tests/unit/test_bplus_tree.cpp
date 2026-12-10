@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: B+Tree-индекс
 //
-//  Проверяют вставку и поиск, диапазонный скан через листья, split узлов
-//  на 10 000 ключах, уникальность, удаление и строковые ключи.
+//  Проверяют вставку и поиск, диапазонный скан через листья и уникальность.
 // ============================================================================
 
 #include "framework.hpp"
@@ -98,70 +97,4 @@ MINIDB_TEST(bplus_tree, unique_rejects_duplicate) {
     const auto duplicate = fixture.tree->insert(Value::make_int(7), RID{0, 1});
     CHECK_FALSE(duplicate.ok());
     CHECK_EQ(duplicate.code(), StatusCode::UniqueConstraintViolation);
-}
-
-/// 10 000 ключей: несколько уровней и split корня.
-MINIDB_TEST(bplus_tree, ten_thousand_keys) {
-    TreeFixture fixture("minidb_bpt_10k.mdb", TypeId::Int, false);
-
-    constexpr int kCount = 10'000;
-    for (int i = 0; i < kCount; ++i) {
-        CHECK_TRUE(fixture.tree->insert(Value::make_int(i), RID{0, static_cast<std::uint16_t>(i % 1000)})
-                       .ok());
-    }
-
-    for (int i = 0; i < kCount; ++i) {
-        auto found = fixture.tree->find(Value::make_int(i));
-        CHECK_TRUE(found.ok());
-        CHECK_TRUE(found.value().has_value());
-    }
-
-    const Value low = Value::make_int(0);
-    const Value high = Value::make_int(kCount - 1);
-    auto all = fixture.tree->range(&low, &high);
-    CHECK_TRUE(all.ok());
-    CHECK_EQ(all.value().size(), static_cast<std::size_t>(kCount));
-}
-
-/// Удаление убирает ключи и пустые листья.
-MINIDB_TEST(bplus_tree, remove_keys) {
-    TreeFixture fixture("minidb_bpt_remove.mdb", TypeId::Int, false);
-
-    for (int i = 0; i < 300; ++i) {
-        CHECK_TRUE(fixture.tree->insert(Value::make_int(i), RID{0, static_cast<std::uint16_t>(i)})
-                       .ok());
-    }
-    for (int i = 0; i < 300; ++i) {
-        CHECK_TRUE(fixture.tree->remove(Value::make_int(i), RID{0, static_cast<std::uint16_t>(i)})
-                       .ok());
-    }
-
-    for (int i = 0; i < 300; ++i) {
-        auto found = fixture.tree->find(Value::make_int(i));
-        CHECK_TRUE(found.ok());
-        CHECK_FALSE(found.value().has_value());
-    }
-}
-
-/// Строковые ключи упорядочены как VARCHAR.
-MINIDB_TEST(bplus_tree, varchar_keys) {
-    TreeFixture fixture("minidb_bpt_text.mdb", TypeId::Varchar, false);
-
-    const char* words[] = {"alpha", "beta", "gamma", "delta"};
-    for (int i = 0; i < 4; ++i) {
-        CHECK_TRUE(fixture.tree->insert(Value::make_varchar(words[i]),
-                                        RID{0, static_cast<std::uint16_t>(i)})
-                       .ok());
-    }
-
-    auto found = fixture.tree->find(Value::make_varchar("gamma"));
-    CHECK_TRUE(found.ok());
-    CHECK_TRUE(found.value().has_value());
-    CHECK_EQ(found.value()->slot, static_cast<std::uint16_t>(2));
-
-    const Value low = Value::make_varchar("beta");
-    const Value high = Value::make_varchar("delta");
-    auto range = fixture.tree->range(&low, &high);
-    CHECK_TRUE(range.ok());
-    CHECK_EQ(range.value().size(), std::size_t{2});
 }

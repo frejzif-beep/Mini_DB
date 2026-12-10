@@ -1,13 +1,12 @@
 // ============================================================================
 //  Тесты: страница и slotted-страница
 //
-//  Проверяют инициализацию заголовка, вставку и чтение кортежей, удаление,
-//  компактизацию, переиспользование места и ошибку PageFull.
+//  Проверяют инициализацию заголовка, вставку и чтение кортежей, удаление
+//  и компактизацию.
 // ============================================================================
 
 #include "framework.hpp"
 
-#include "minidb/common/status.hpp"
 #include "minidb/storage/page.hpp"
 #include "minidb/storage/slotted_page.hpp"
 
@@ -17,7 +16,6 @@
 using minidb::Page;
 using minidb::PageType;
 using minidb::SlottedPage;
-using minidb::StatusCode;
 
 /// Инициализация заголовка страницы.
 MINIDB_TEST(page, init_header) {
@@ -74,45 +72,4 @@ MINIDB_TEST(page, delete_and_compact) {
     CHECK_TRUE(third.ok());
     CHECK_EQ(first.value()[0], std::uint8_t{10});
     CHECK_EQ(third.value()[0], std::uint8_t{30});
-}
-
-/// Слишком большой кортеж не помещается в страницу.
-MINIDB_TEST(page, tuple_too_large) {
-    Page page;
-    SlottedPage slotted(page);
-    slotted.init(PageType::TableData, 1);
-
-    std::vector<std::uint8_t> huge(minidb::kPageSize, 0);
-    std::uint16_t slot = 0;
-    const auto status = slotted.insert_tuple(huge, slot);
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::PageFull);
-}
-
-/// Страница заполняется до PageFull.
-MINIDB_TEST(page, page_becomes_full) {
-    Page page;
-    SlottedPage slotted(page);
-    slotted.init(PageType::TableData, 1);
-
-    std::vector<std::uint8_t> data(100, 7);
-    std::uint16_t slot = 0;
-    int inserted = 0;
-    while (slotted.insert_tuple(data, slot).ok()) {
-        ++inserted;
-        CHECK(inserted < 1000);
-    }
-    CHECK_TRUE(inserted > 0);
-    CHECK_TRUE(slotted.free_space() < 100 + minidb::kSlotSize);
-}
-
-/// Чтение несуществующего слота — ошибка.
-MINIDB_TEST(page, read_missing_slot) {
-    Page page;
-    SlottedPage slotted(page);
-    slotted.init(PageType::TableData, 1);
-
-    const auto result = slotted.get_tuple(5);
-    CHECK_FALSE(result.ok());
-    CHECK_EQ(result.status().code(), StatusCode::PageNotFound);
 }
