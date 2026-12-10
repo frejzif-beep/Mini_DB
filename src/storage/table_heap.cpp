@@ -1,6 +1,6 @@
 // MiniDB — реализация heap таблицы
 //
-//  Вставка ищет страницу через FreeSpaceMap, при отсутствии места выделяет
+//  Вставка ищет первую страницу с местом, при отсутствии места выделяет
 //  новую страницу и связывает её с предыдущей. Сканирование идёт по цепочке
 //  next_page_id и читает живые слоты каждой slotted-страницы.
 
@@ -19,7 +19,7 @@ constexpr std::uint64_t kMaxPagesToVisit = 10'000'000;
 
 }  // namespace
 
-/// Создать heap и при необходимости восстановить карту места.
+/// Создать heap и при необходимости найти последнюю страницу.
 TableHeap::TableHeap(BufferPoolManager& buffer_pool, std::uint32_t first_page_id)
     : buffer_pool_(buffer_pool), first_page_id_(first_page_id) {
     if (first_page_id_ != kInvalidPageId) {
@@ -27,9 +27,8 @@ TableHeap::TableHeap(BufferPoolManager& buffer_pool, std::uint32_t first_page_id
     }
 }
 
-/// Перестроить карту свободного места по цепочке страниц.
+/// Пройти цепочку страниц и найти последнюю.
 Status TableHeap::rebuild() {
-    free_space_.clear();
     last_page_id_ = kInvalidPageId;
 
     std::uint32_t current = first_page_id_;
@@ -50,8 +49,6 @@ Status TableHeap::rebuild() {
                                  std::format("страница {} не является страницей данных", current));
         }
 
-        SlottedPage slotted(*page.value());
-        free_space_.set(current, slotted.free_space());
         last_page_id_ = current;
         const std::uint32_t next = page.value()->next_page_id();
         (void)buffer_pool_.unpin_page(current, false);
@@ -93,7 +90,6 @@ Result<std::uint32_t> TableHeap::allocate_new_page() {
     }
 
     last_page_id_ = page_id;
-    free_space_.set(page_id, slotted.free_space());
     const Status unpinned = buffer_pool_.unpin_page(page_id, true);
     if (!unpinned.ok()) {
         return unpinned;
@@ -112,19 +108,38 @@ Result<RID> TableHeap::insert_tuple(std::span<const std::uint8_t> tuple) {
                                          tuple.size()));
     }
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        std::uint32_t page_id = kInvalidPageId;
-        if (auto candidate = free_space_.find(tuple.size())) {
-            page_id = *candidate;
-        } else {
-            auto allocated = allocate_new_page();
-            if (!allocated.ok()) {
-                return allocated.status();
+    // Обычный случай: кортеж добавляется в последнюю страницу цепочки.
+    if (last_page_id_ != kInvalidPageId) {
+        auto page = buffer_pool_.fetch_page(last_page_id_);
+        if (!page.ok()) {
+            return page.status();
+        }
+        SlottedPage slotted(*page.value());
+        std::uint16_t slot = 0;
+        const Status inserted = slotted.insert_tuple(tuple, slot);
+        if (inserted.ok()) {
+            const Status unpinned = buffer_pool_.unpin_page(last_page_id_, true);
+            if (!unpinned.ok()) {
+                return unpinned;
             }
-            page_id = allocated.value();
+            return RID{last_page_id_, slot};
+        }
+        (void)buffer_pool_.unpin_page(last_page_id_, false);
+        if (inserted.code() != StatusCode::PageFull) {
+            return inserted;
+        }
+    }
+
+    // Последняя страница полна — ищем более раннюю страницу с местом.
+    std::uint32_t current = first_page_id_;
+    std::uint64_t visited = 0;
+    while (current != kInvalidPageId && current != last_page_id_) {
+        if (++visited > kMaxPagesToVisit) {
+            return Status::error(StatusCode::FileCorrupted,
+                                 "цепочка страниц таблицы зациклена");
         }
 
-        auto page = buffer_pool_.fetch_page(page_id);
+        auto page = buffer_pool_.fetch_page(current);
         if (!page.ok()) {
             return page.status();
         }
@@ -133,26 +148,45 @@ Result<RID> TableHeap::insert_tuple(std::span<const std::uint8_t> tuple) {
         std::uint16_t slot = 0;
         const Status inserted = slotted.insert_tuple(tuple, slot);
         if (inserted.ok()) {
-            free_space_.set(page_id, slotted.free_space());
-            const Status unpinned = buffer_pool_.unpin_page(page_id, true);
+            const Status unpinned = buffer_pool_.unpin_page(current, true);
             if (!unpinned.ok()) {
                 return unpinned;
             }
-            return RID{page_id, slot};
+            return RID{current, slot};
         }
 
-        free_space_.set(page_id, slotted.free_space());
-        (void)buffer_pool_.unpin_page(page_id, false);
+        const std::uint32_t next = page.value()->next_page_id();
+        (void)buffer_pool_.unpin_page(current, false);
         if (inserted.code() != StatusCode::PageFull) {
             return inserted;
         }
-        // Оценка в карте устарела или страница действительно заполнена.
-        free_space_.erase(page_id);
+        current = next;
     }
 
-    return Status::error(StatusCode::PageFull,
-                         std::format("не удалось найти место для кортежа размером {} байт",
-                                     tuple.size()));
+    // Места нигде нет — выделяем новую страницу.
+    auto allocated = allocate_new_page();
+    if (!allocated.ok()) {
+        return allocated.status();
+    }
+    const std::uint32_t page_id = allocated.value();
+
+    auto page = buffer_pool_.fetch_page(page_id);
+    if (!page.ok()) {
+        return page.status();
+    }
+
+    SlottedPage slotted(*page.value());
+    std::uint16_t slot = 0;
+    const Status inserted = slotted.insert_tuple(tuple, slot);
+    if (!inserted.ok()) {
+        (void)buffer_pool_.unpin_page(page_id, false);
+        return inserted;
+    }
+    const Status unpinned = buffer_pool_.unpin_page(page_id, true);
+    if (!unpinned.ok()) {
+        return unpinned;
+    }
+    return RID{page_id, slot};
 }
 
 /// Удалить кортеж.
@@ -173,7 +207,6 @@ Status TableHeap::delete_tuple(RID rid) {
     }
 
     slotted.compact();
-    free_space_.set(rid.page_id, slotted.free_space());
     return buffer_pool_.unpin_page(rid.page_id, true);
 }
 
@@ -310,12 +343,11 @@ Result<std::vector<std::uint32_t>> TableHeap::page_ids() const {
     return ids;
 }
 
-/// Задать первую страницу и перестроить карту.
+/// Задать первую страницу и перестроить цепочку.
 Status TableHeap::set_first_page_id(std::uint32_t page_id) {
     first_page_id_ = page_id;
     init_status_ = Status::success();
     if (page_id == kInvalidPageId) {
-        free_space_.clear();
         last_page_id_ = kInvalidPageId;
         return Status::success();
     }
@@ -324,3 +356,4 @@ Status TableHeap::set_first_page_id(std::uint32_t page_id) {
 }
 
 }  // namespace minidb
+

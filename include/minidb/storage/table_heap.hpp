@@ -8,7 +8,6 @@
 
 #include "minidb/common/result.hpp"
 #include "minidb/storage/buffer_pool.hpp"
-#include "minidb/storage/free_space_map.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -38,7 +37,7 @@ struct TableScan {
 /// Набор страниц с кортежами одной таблицы.
 class TableHeap {
 public:
-    /// Привязать heap к пулу; при наличии первой страницы построить карту места.
+    /// Привязать heap к пулу; при наличии первой страницы найти последнюю.
     TableHeap(BufferPoolManager& buffer_pool, std::uint32_t first_page_id = kInvalidPageId);
 
     /// Вставить кортеж в первую подходящую страницу.
@@ -62,17 +61,17 @@ public:
     /// Первая страница цепочки.
     [[nodiscard]] std::uint32_t first_page_id() const noexcept { return first_page_id_; }
 
-    /// Задать первую страницу и перестроить карту места.
+    /// Задать первую страницу и перестроить цепочку.
     [[nodiscard]] Status set_first_page_id(std::uint32_t page_id);
 
     /// Последняя известная страница цепочки.
     [[nodiscard]] std::uint32_t last_page_id() const noexcept { return last_page_id_; }
 
-    /// Ошибка построения карты при открытии, если была.
+    /// Ошибка инициализации при открытии, если была.
     [[nodiscard]] const Status& init_status() const noexcept { return init_status_; }
 
 private:
-    /// Пройти цепочку страниц и восстановить FreeSpaceMap.
+    /// Пройти цепочку страниц и найти последнюю.
     [[nodiscard]] Status rebuild();
 
     /// Выделить новую страницу, связать её с цепочкой и вернуть номер.
@@ -84,7 +83,6 @@ private:
     BufferPoolManager& buffer_pool_;
     std::uint32_t first_page_id_ = kInvalidPageId;
     std::uint32_t last_page_id_ = kInvalidPageId;
-    FreeSpaceMap free_space_;
     Status init_status_;
 };
 
