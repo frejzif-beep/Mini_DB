@@ -31,7 +31,7 @@ public:
     DiskManager(const DiskManager&) = delete;
     DiskManager& operator=(const DiskManager&) = delete;
 
-    /// Прочитать страницу по номеру с проверкой checksum.
+    /// Прочитать страницу по номеру.
     [[nodiscard]] Status read_page(std::uint32_t page_id, Page& page) const;
 
     /// Записать страницу; при необходимости расширить файл.
@@ -79,9 +79,6 @@ private:
 
     /// Записать ровно одну страницу без изменения счётчиков.
     [[nodiscard]] Status write_raw(std::uint32_t page_id, const std::uint8_t* buffer);
-
-    /// Проверить checksum прочитанной страницы.
-    [[nodiscard]] Status verify_checksum(const std::uint8_t* buffer) const;
 
     std::FILE* file_ = nullptr;
     std::string path_;

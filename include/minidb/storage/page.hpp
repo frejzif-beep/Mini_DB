@@ -1,8 +1,8 @@
 // MiniDB — страница файла БД
 //
 //  Фиксированный блок 4096 байт с общим заголовком: номер страницы, LSN,
-//  тип, число слотов, указатель свободного места, ссылка на следующую
-//  страницу и checksum. Поверх Page работают SlottedPage и каталог.
+//  тип, число слотов, указатель свободного места и ссылка на следующую
+//  страницу. Поверх Page работают SlottedPage и каталог.
 
 #pragma once
 
@@ -32,7 +32,6 @@ inline constexpr std::size_t kNslots = 13;
 inline constexpr std::size_t kFreePtr = 15;
 inline constexpr std::size_t kFlags = 17;
 inline constexpr std::size_t kNextPageId = 19;
-inline constexpr std::size_t kChecksum = 23;
 }  // namespace page_offsets
 
 /// Одна страница файла БД.
@@ -91,12 +90,6 @@ public:
 
     /// Задать следующую страницу цепочки.
     void set_next_page_id(std::uint32_t next_page_id) noexcept;
-
-    /// Сохранённый checksum.
-    [[nodiscard]] std::uint32_t checksum() const noexcept;
-
-    /// Записать checksum.
-    void set_checksum(std::uint32_t checksum) noexcept;
 
 private:
     std::array<std::uint8_t, kPageSize> data_{};

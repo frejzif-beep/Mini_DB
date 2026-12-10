@@ -79,14 +79,4 @@ void Page::set_next_page_id(std::uint32_t next_page_id) noexcept {
     store_u32(data_.data() + page_offsets::kNextPageId, next_page_id);
 }
 
-/// Сохранённый checksum.
-std::uint32_t Page::checksum() const noexcept {
-    return load_u32(data_.data() + page_offsets::kChecksum);
-}
-
-/// Записать checksum.
-void Page::set_checksum(std::uint32_t checksum) noexcept {
-    store_u32(data_.data() + page_offsets::kChecksum, checksum);
-}
-
 }  // namespace minidb

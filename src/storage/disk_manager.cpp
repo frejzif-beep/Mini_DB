@@ -2,13 +2,11 @@
 //
 //  Файл состоит из страниц по 4096 байт. Страница 0 — заголовок с magic
 //  "MINIDB01", версией формата, числом страниц и корнем каталога.
-//  Каждая страница снабжается CRC32; при чтении checksum проверяется.
 
 #include "minidb/storage/disk_manager.hpp"
 
 #include "minidb/common/byte_io.hpp"
 #include "minidb/common/constants.hpp"
-#include "minidb/storage/checksum.hpp"
 
 #include <array>
 #include <cstring>
@@ -47,14 +45,6 @@ void sync_file(std::FILE* file) {
 #else
     (void)fsync(fileno(file));
 #endif
-}
-
-/// Посчитать checksum и записать его в байты страницы.
-void set_page_checksum(std::array<std::uint8_t, kPageSize>& bytes) {
-    store_u32(bytes.data() + kPageChecksumOffset, 0);
-    const std::uint32_t checksum =
-        crc32(std::span<const std::uint8_t>(bytes.data(), bytes.size()));
-    store_u32(bytes.data() + kPageChecksumOffset, checksum);
 }
 
 }  // namespace
@@ -117,11 +107,6 @@ Status DiskManager::read_header() {
         return read;
     }
 
-    const Status checksum = verify_checksum(buffer.data());
-    if (!checksum.ok()) {
-        return checksum;
-    }
-
     if (std::memcmp(buffer.data() + kMagicOffset, kMagic, sizeof(kMagic)) != 0) {
         return Status::error(StatusCode::FileCorrupted,
                              std::format("файл \"{}\" не является базой MiniDB", path_));
@@ -166,7 +151,6 @@ Status DiskManager::read_header() {
 
 /// Записать страницу 0 из текущих полей.
 Status DiskManager::write_header_page() {
-    std::array<std::uint8_t, kPageSize> bytes{};
     Page header;
     header.set_page_id(0);
     header.set_type(PageType::Header);
@@ -179,30 +163,12 @@ Status DiskManager::write_header_page() {
     const std::uint32_t free_head_encoded =
         free_list_head_ == kInvalidPageId ? 0 : free_list_head_ + 1;
     store_u32(header.data() + kFreeListOffset, free_head_encoded);
-    std::memcpy(bytes.data(), header.data(), kPageSize);
-    set_page_checksum(bytes);
 
-    const Status written = write_raw(0, bytes.data());
+    const Status written = write_raw(0, header.data());
     if (written.ok()) {
         header_dirty_ = false;
     }
     return written;
-}
-
-/// Проверить checksum страницы.
-Status DiskManager::verify_checksum(const std::uint8_t* buffer) const {
-    const std::uint32_t stored = load_u32(buffer + kPageChecksumOffset);
-    if (stored == 0) {
-        return Status::success();
-    }
-    const std::uint32_t actual =
-        page_checksum(std::span<const std::uint8_t>(buffer, kPageSize));
-    if (stored != actual) {
-        return Status::error(StatusCode::FileCorrupted,
-                             std::format("checksum страницы не совпадает ({} != {})", stored,
-                                         actual));
-    }
-    return Status::success();
 }
 
 /// Прочитать страницу без проверки.
@@ -233,7 +199,7 @@ Status DiskManager::write_raw(std::uint32_t page_id, const std::uint8_t* buffer)
     return Status::success();
 }
 
-/// Прочитать страницу с проверкой границ и checksum.
+/// Прочитать страницу с проверкой границ.
 Status DiskManager::read_page(std::uint32_t page_id, Page& page) const {
     if (page_id >= page_count_) {
         return Status::error(StatusCode::PageNotFound,
@@ -244,10 +210,6 @@ Status DiskManager::read_page(std::uint32_t page_id, Page& page) const {
     const Status read = read_raw(page_id, buffer.data());
     if (!read.ok()) {
         return read;
-    }
-    const Status checksum = verify_checksum(buffer.data());
-    if (!checksum.ok()) {
-        return checksum;
     }
     std::memcpy(page.data(), buffer.data(), kPageSize);
     return Status::success();
@@ -261,11 +223,7 @@ Status DiskManager::write_page(std::uint32_t page_id, const Page& page) {
                                          page_count_));
     }
 
-    std::array<std::uint8_t, kPageSize> bytes{};
-    std::memcpy(bytes.data(), page.data(), kPageSize);
-    set_page_checksum(bytes);
-
-    const Status written = write_raw(page_id, bytes.data());
+    const Status written = write_raw(page_id, page.data());
     if (!written.ok()) {
         return written;
     }
