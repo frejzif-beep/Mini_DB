@@ -1,8 +1,8 @@
 -- ============================================================================
 --  MiniDB — демонстрация этапа 6 (агрегация и JOIN)
 --
---  INNER JOIN и LEFT JOIN, COUNT/SUM/AVG/MIN/MAX, GROUP BY, HAVING,
---  ORDER BY по агрегату и EXPLAIN.
+--  INNER JOIN и LEFT JOIN, COUNT/SUM/AVG/MIN/MAX, GROUP BY, HAVING и
+--  ORDER BY по агрегату.
 --
 --  Запуск:
 --    del data\stage6.mdb
@@ -31,8 +31,6 @@ INSERT INTO employees (id, name, dept_id, salary) VALUES
     (5, 'Дина',  9, 300);
 
 -- INNER JOIN: сотрудники вместе с отделом.
-EXPLAIN SELECT e.name, d.name FROM employees e JOIN departments d
-    ON e.dept_id = d.id;
 SELECT e.name, d.name
 FROM employees e JOIN departments d ON e.dept_id = d.id
 ORDER BY e.id;

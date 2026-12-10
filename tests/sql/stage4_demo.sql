@@ -60,7 +60,4 @@ DELETE FROM employees WHERE salary < 100000;
 
 SELECT id, name, salary FROM employees ORDER BY id;
 
--- EXPLAIN: упрощённый план запроса.
-EXPLAIN SELECT name FROM employees WHERE salary > 100000 ORDER BY salary DESC LIMIT 2;
-
 SELECT COUNT(*) FROM employees;

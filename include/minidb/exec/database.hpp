@@ -61,9 +61,6 @@ public:
     /// Выполнить DELETE с необязательным WHERE.
     [[nodiscard]] Result<exec::DeleteResult> execute_delete(const sql::DeleteStmt& statement);
 
-    /// Построить упрощённый план выполнения для EXPLAIN.
-    [[nodiscard]] Result<std::string> explain(const sql::Statement& statement);
-
     /// Число живых строк таблицы.
     [[nodiscard]] Result<std::uint64_t> row_count(std::string_view table) const;
 

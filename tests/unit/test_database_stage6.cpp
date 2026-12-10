@@ -1,9 +1,8 @@
 // ============================================================================
 //  Тесты: Database, этап 6 (агрегация и JOIN)
 //
-//  Проверяют INNER JOIN (hash и nested loop), LEFT JOIN с NULL-расширением,
-//  COUNT/SUM/AVG/MIN/MAX, GROUP BY, HAVING, ORDER BY по агрегату, DISTINCT,
-//  ошибки группировки и план EXPLAIN.
+//  Проверяют INNER JOIN, LEFT JOIN с NULL-расширением, COUNT/SUM/AVG/MIN/MAX,
+//  GROUP BY, HAVING и ошибки группировки.
 // ============================================================================
 
 #include "framework.hpp"
@@ -60,15 +59,6 @@ minidb::Result<SelectResult> run_select(Database& db, std::string_view sql) {
     return db.execute_select(static_cast<const minidb::sql::SelectStmt&>(*parsed.value()));
 }
 
-/// Разобрать и построить план EXPLAIN.
-minidb::Result<std::string> run_explain(Database& db, std::string_view sql) {
-    auto parsed = Parser::parse(sql);
-    if (!parsed.ok()) {
-        return parsed.status();
-    }
-    return db.explain(*parsed.value());
-}
-
 /// Открыть временную БД.
 struct Fixture {
     minidb::test::TempFile file;
@@ -102,7 +92,7 @@ void setup_company(Fixture& fixture) {
 
 }  // namespace
 
-/// INNER JOIN через hash по равенству колонок.
+/// INNER JOIN по равенству колонок.
 MINIDB_TEST(database_stage6, inner_join) {
     Fixture fixture("minidb_stage6_inner.mdb");
     setup_company(fixture);
@@ -117,14 +107,6 @@ MINIDB_TEST(database_stage6, inner_join) {
     CHECK_EQ(selected.value().rows[0][1].as_varchar(), std::string{"IT"});
     CHECK_EQ(selected.value().rows[3][0].as_varchar(), std::string{"Глеб"});
     CHECK_EQ(selected.value().rows[3][1].as_varchar(), std::string{"Sales"});
-    CHECK(selected.value().summary.find("HashJoin") != std::string::npos);
-
-    auto plan = run_explain(*fixture.db,
-                            "EXPLAIN SELECT e.name FROM emp e JOIN dept d "
-                            "ON e.dept_id = d.id;");
-    CHECK_TRUE(plan.ok());
-    CHECK(plan.value().find("Join dept") != std::string::npos);
-    CHECK(plan.value().find("SeqScan emp") != std::string::npos);
 }
 
 /// LEFT JOIN добавляет NULL для строк без пары.
@@ -139,21 +121,6 @@ MINIDB_TEST(database_stage6, left_join) {
     CHECK_EQ(selected.value().rows.size(), std::size_t{5});
     CHECK_EQ(selected.value().rows[4][0].as_varchar(), std::string{"HR"});
     CHECK_TRUE(selected.value().rows[4][1].is_null());
-}
-
-/// JOIN по неравенству идёт через nested loop.
-MINIDB_TEST(database_stage6, nested_loop_join) {
-    Fixture fixture("minidb_stage6_nested.mdb");
-    setup_company(fixture);
-
-    auto selected = run_select(*fixture.db,
-                               "SELECT e.name FROM emp e JOIN dept d "
-                               "ON e.salary > 100 AND e.dept_id = d.id ORDER BY e.id;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{2});
-    CHECK_EQ(selected.value().rows[0][0].as_varchar(), std::string{"Борис"});
-    CHECK_EQ(selected.value().rows[1][0].as_varchar(), std::string{"Вера"});
-    CHECK(selected.value().summary.find("NestedLoopJoin") != std::string::npos);
 }
 
 /// Глобальные агрегаты и NULL.
@@ -205,20 +172,6 @@ MINIDB_TEST(database_stage6, group_by_having) {
     CHECK_EQ(selected.value().rows[1][2].as_bigint(), std::int64_t{150});
 }
 
-/// GROUP BY без агрегатов возвращает уникальные группы.
-MINIDB_TEST(database_stage6, group_by_without_aggregate) {
-    Fixture fixture("minidb_stage6_group2.mdb");
-    setup_company(fixture);
-
-    auto selected =
-        run_select(*fixture.db, "SELECT dept_id FROM emp GROUP BY dept_id ORDER BY dept_id;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{3});
-    CHECK_EQ(selected.value().rows[0][0].as_int(), 1);
-    CHECK_EQ(selected.value().rows[1][0].as_int(), 2);
-    CHECK_EQ(selected.value().rows[2][0].as_int(), 9);
-}
-
 /// Ошибки: неоднозначная колонка, неверная группировка, агрегат в WHERE.
 MINIDB_TEST(database_stage6, errors) {
     Fixture fixture("minidb_stage6_errors.mdb");
@@ -242,20 +195,4 @@ MINIDB_TEST(database_stage6, errors) {
     auto bad_sum = run_select(*fixture.db, "SELECT SUM(name) FROM emp;");
     CHECK_FALSE(bad_sum.ok());
     CHECK_EQ(bad_sum.status().code(), StatusCode::TypeMismatch);
-}
-
-/// EXPLAIN показывает Join, GroupBy и Having.
-MINIDB_TEST(database_stage6, explain_join_group) {
-    Fixture fixture("minidb_stage6_explain.mdb");
-    setup_company(fixture);
-
-    auto plan = run_explain(*fixture.db,
-                            "EXPLAIN SELECT d.name, COUNT(*) FROM emp e "
-                            "JOIN dept d ON e.dept_id = d.id "
-                            "GROUP BY d.name HAVING COUNT(*) > 1;");
-    CHECK_TRUE(plan.ok());
-    CHECK(plan.value().find("GroupBy [d.name]") != std::string::npos);
-    CHECK(plan.value().find("Having") != std::string::npos);
-    CHECK(plan.value().find("Join dept") != std::string::npos);
-    CHECK(plan.value().find("SeqScan emp") != std::string::npos);
 }

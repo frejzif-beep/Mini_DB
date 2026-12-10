@@ -9,7 +9,6 @@
 #include "minidb/exec/database.hpp"
 
 #include "minidb/common/byte_io.hpp"
-#include "minidb/common/logging.hpp"
 #include "minidb/common/string_utils.hpp"
 #include "minidb/exec/binder.hpp"
 #include "minidb/exec/constant_evaluator.hpp"
@@ -623,32 +622,6 @@ std::string select_header(const sql::SelectItem& item) {
     return item.expr != nullptr ? format_expression(*item.expr) : "?";
 }
 
-/// Строка плана с отступом.
-std::string plan_line(std::size_t level, std::string_view text) {
-    std::string result;
-    if (level > 0) {
-        result.append((level - 1) * 3, ' ');
-        result += "└─ ";
-    }
-    result += text;
-    result += '\n';
-    return result;
-}
-
-/// Описание ORDER BY для EXPLAIN.
-std::string order_by_text(const std::vector<sql::OrderByItem>& items) {
-    std::string text = "Sort (";
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        if (i > 0) {
-            text += ", ";
-        }
-        text += format_expression(*items[i].expr);
-        text += items[i].descending ? " DESC" : " ASC";
-    }
-    text += ')';
-    return text;
-}
-
 /// Применить OFFSET/LIMIT к вектору строк.
 template <typename T>
 void apply_limit_offset(std::vector<T>& rows, bool has_limit, std::int64_t limit,
@@ -709,22 +682,13 @@ Result<std::unique_ptr<Database>> Database::open(const std::string& path, bool c
 /// Закрыть БД: сохранить каталог и сбросить страницы.
 Database::~Database() {
     if (catalog_dirty_) {
-        const Status saved = save_catalog();
-        if (!saved.ok()) {
-            log::error("не удалось сохранить каталог: {}", saved.message());
-        }
+        (void)save_catalog();
     }
     if (buffer_pool_) {
-        const Status flushed = buffer_pool_->flush_all();
-        if (!flushed.ok()) {
-            log::error("не удалось сбросить страницы: {}", flushed.message());
-        }
+        (void)buffer_pool_->flush_all();
     }
     if (disk_) {
-        const Status flushed = disk_->flush();
-        if (!flushed.ok()) {
-            log::error("не удалось сбросить файл БД: {}", flushed.message());
-        }
+        (void)disk_->flush();
     }
 }
 
@@ -2275,256 +2239,6 @@ Result<exec::DeleteResult> Database::execute_delete(const sql::DeleteStmt& state
     return exec::DeleteResult{removed,
                               std::format("DELETE {}  ·  строк удалено {}", table.value()->name,
                                           removed)};
-}
-
-/// Построить план выполнения.
-Result<std::string> Database::explain(const sql::Statement& statement) {
-    switch (statement.kind()) {
-        case sql::StatementKind::Select: {
-            const auto& select = static_cast<const sql::SelectStmt&>(statement);
-            if (!select.has_from) {
-                return std::string{"Project (без FROM)\n"};
-            }
-
-            auto first_table = catalog_.find_table(select.from_table);
-            if (!first_table.ok()) {
-                return first_table.status();
-            }
-
-            std::vector<exec::RowSource> row_sources;
-            row_sources.push_back(exec::RowSource{&first_table.value()->schema,
-                                                  first_table.value()->name,
-                                                  select.from_alias, 0});
-            std::size_t width = first_table.value()->schema.size();
-            for (const sql::JoinClause& join : select.joins) {
-                auto joined = catalog_.find_table(join.table);
-                if (!joined.ok()) {
-                    return joined.status();
-                }
-                row_sources.push_back(exec::RowSource{&joined.value()->schema,
-                                                      joined.value()->name, join.alias, width});
-                width += joined.value()->schema.size();
-                RowContext join_context;
-                join_context.sources = &row_sources;
-                if (join.on == nullptr) {
-                    return Status::error(StatusCode::InvalidArgument,
-                                         "JOIN требует условие ON");
-                }
-                const Status join_bound = Binder::bind_expression(*join.on, join_context);
-                if (!join_bound.ok()) {
-                    return join_bound;
-                }
-            }
-
-            RowContext context;
-            context.sources = &row_sources;
-            const Status bound = Binder::bind_where(select.where.get(), context);
-            if (!bound.ok()) {
-                return bound;
-            }
-            for (const sql::SelectItem& item : select.items) {
-                if (!item.star && item.expr != nullptr) {
-                    const Status item_bound = Binder::bind_expression(*item.expr, context);
-                    if (!item_bound.ok()) {
-                        return item_bound;
-                    }
-                }
-            }
-            for (const sql::ExprPtr& group : select.group_by) {
-                const Status group_bound = Binder::bind_expression(*group, context);
-                if (!group_bound.ok()) {
-                    return group_bound;
-                }
-            }
-            if (select.having != nullptr) {
-                const Status having_bound = Binder::bind_expression(*select.having, context);
-                if (!having_bound.ok()) {
-                    return having_bound;
-                }
-            }
-            std::unordered_set<std::string> aliases;
-            for (const sql::SelectItem& item : select.items) {
-                if (!item.alias.empty()) {
-                    aliases.insert(to_lower_ascii(item.alias));
-                }
-            }
-            for (const sql::OrderByItem& item : select.order_by) {
-                bool is_alias = false;
-                if (item.expr->kind() == sql::ExprKind::ColumnRef) {
-                    const auto& reference = static_cast<const sql::ColumnRefExpr&>(*item.expr);
-                    is_alias = reference.table.empty() &&
-                               aliases.find(to_lower_ascii(reference.name)) != aliases.end();
-                }
-                if (is_alias) {
-                    continue;
-                }
-                const Status order_bound = Binder::bind_expression(*item.expr, context);
-                if (!order_bound.ok()) {
-                    return order_bound;
-                }
-            }
-
-            std::vector<const sql::FunctionCallExpr*> aggregate_calls;
-            for (const sql::SelectItem& item : select.items) {
-                Status status = collect_aggregate_calls(item.expr.get(), aggregate_calls);
-                if (!status.ok()) {
-                    return status;
-                }
-            }
-            Status having_calls =
-                collect_aggregate_calls(select.having.get(), aggregate_calls);
-            if (!having_calls.ok()) {
-                return having_calls;
-            }
-            const bool grouping = !select.group_by.empty() || !aggregate_calls.empty() ||
-                                  select.having != nullptr;
-
-            std::string plan;
-            std::size_t level = 0;
-            if (select.has_limit || select.has_offset) {
-                plan += plan_line(level++, std::format("Limit {} Offset {}",
-                                                       select.has_limit ? select.limit : -1,
-                                                       select.has_offset ? select.offset : 0));
-            }
-            if (!select.order_by.empty()) {
-                plan += plan_line(level++, order_by_text(select.order_by));
-            }
-            if (select.distinct) {
-                plan += plan_line(level++, "Distinct");
-            }
-
-            if (!select.group_by.empty()) {
-                std::string group = "GroupBy [";
-                for (std::size_t i = 0; i < select.group_by.size(); ++i) {
-                    if (i > 0) {
-                        group += ", ";
-                    }
-                    group += format_expression(*select.group_by[i]);
-                }
-                group += ']';
-                plan += plan_line(level++, group);
-            }
-            if (select.having != nullptr) {
-                plan += plan_line(level++, "Having (" + format_expression(*select.having) + ")");
-            }
-
-            if (grouping && select.group_by.empty()) {
-                std::string aggregates = "Aggregate [";
-                for (std::size_t i = 0; i < select.items.size(); ++i) {
-                    if (i > 0) {
-                        aggregates += ", ";
-                    }
-                    aggregates += select_header(select.items[i]);
-                }
-                aggregates += ']';
-                plan += plan_line(level++, aggregates);
-            } else {
-                std::string project = "Project [";
-                for (std::size_t i = 0; i < select.items.size(); ++i) {
-                    if (i > 0) {
-                        project += ", ";
-                    }
-                    project += select_header(select.items[i]);
-                }
-                project += ']';
-                plan += plan_line(level++, project);
-            }
-
-            if (select.where != nullptr) {
-                plan += plan_line(level++, "Filter (" + format_expression(*select.where) + ")");
-            }
-
-            if (select.joins.empty()) {
-                const std::optional<IndexPredicate> predicate =
-                    make_index_predicate(*first_table.value(), select.where.get());
-                if (predicate.has_value()) {
-                    plan += plan_line(level, std::format("IndexScan {} using {}",
-                                                         first_table.value()->name,
-                                                         predicate->index->name));
-                } else {
-                    plan += plan_line(level, "SeqScan " + first_table.value()->name);
-                }
-                return plan;
-            }
-
-            for (const sql::JoinClause& join : select.joins) {
-                const std::string kind = join.left ? "LeftJoin" : "Join";
-                const std::string condition =
-                    join.on != nullptr ? format_expression(*join.on) : "?";
-                plan += plan_line(level++, std::format("{} {} ON ({})", kind, join.table,
-                                                       condition));
-            }
-            plan += plan_line(level, "SeqScan " + first_table.value()->name);
-            for (const sql::JoinClause& join : select.joins) {
-                plan += plan_line(level, "SeqScan " + join.table);
-            }
-            return plan;
-        }
-
-        case sql::StatementKind::Update: {
-            const auto& update = static_cast<const sql::UpdateStmt&>(statement);
-            auto table = catalog_.find_table(update.table);
-            if (!table.ok()) {
-                return table.status();
-            }
-            RowContext context{&table.value()->schema, table.value()->name, ""};
-            const Status bound = Binder::bind_where(update.where.get(), context);
-            if (!bound.ok()) {
-                return bound;
-            }
-            std::string plan = plan_line(0, "Update " + table.value()->name);
-            if (update.where != nullptr) {
-                plan += plan_line(1, "Filter (" + format_expression(*update.where) + ")");
-            }
-            plan += plan_line(update.where != nullptr ? 2 : 1, "SeqScan " + table.value()->name);
-            return plan;
-        }
-
-        case sql::StatementKind::Delete: {
-            const auto& remove = static_cast<const sql::DeleteStmt&>(statement);
-            auto table = catalog_.find_table(remove.table);
-            if (!table.ok()) {
-                return table.status();
-            }
-            RowContext context{&table.value()->schema, table.value()->name, ""};
-            const Status bound = Binder::bind_where(remove.where.get(), context);
-            if (!bound.ok()) {
-                return bound;
-            }
-            std::string plan = plan_line(0, "Delete " + table.value()->name);
-            if (remove.where != nullptr) {
-                plan += plan_line(1, "Filter (" + format_expression(*remove.where) + ")");
-            }
-            plan += plan_line(remove.where != nullptr ? 2 : 1, "SeqScan " + table.value()->name);
-            return plan;
-        }
-
-        case sql::StatementKind::Insert: {
-            const auto& insert = static_cast<const sql::InsertStmt&>(statement);
-            return plan_line(0, std::format("Insert {} ({} строк)", insert.table,
-                                            insert.rows.size()));
-        }
-
-        case sql::StatementKind::CreateTable:
-            return std::string{"DDL CREATE TABLE\n"};
-        case sql::StatementKind::DropTable:
-            return std::string{"DDL DROP TABLE\n"};
-        case sql::StatementKind::CreateIndex:
-            return std::string{"DDL CREATE INDEX\n"};
-        case sql::StatementKind::DropIndex:
-            return std::string{"DDL DROP INDEX\n"};
-        case sql::StatementKind::DescribeTable:
-            return std::string{"DDL DESCRIBE\n"};
-        case sql::StatementKind::Explain: {
-            const auto& explain_statement = static_cast<const sql::ExplainStmt&>(statement);
-            if (explain_statement.statement == nullptr) {
-                return Status::error(StatusCode::Internal, "EXPLAIN без инструкции");
-            }
-            return explain(*explain_statement.statement);
-        }
-    }
-
-    return Status::error(StatusCode::NotImplemented, "EXPLAIN для этой инструкции не поддержан");
 }
 
 /// Число живых строк таблицы.

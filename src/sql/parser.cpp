@@ -67,8 +67,7 @@ Result<StatementPtr> Parser::parse_statement() {
     if (first.type == TokenType::End) {
         return error_at(
             first,
-            "пустой запрос: ожидалось CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE "
-            "или EXPLAIN");
+            "пустой запрос: ожидалось CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE или DELETE");
     }
 
     if (match(TokenType::Create)) {
@@ -139,17 +138,8 @@ Result<StatementPtr> Parser::parse_statement() {
         result.value()->pos = first.pos;
         return result;
     }
-    if (match(TokenType::Explain)) {
-        auto result = parse_explain();
-        if (!result.ok()) {
-            return result.status();
-        }
-        result.value()->pos = first.pos;
-        return result;
-    }
-
     return unexpected(first,
-                      "CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE, DELETE или EXPLAIN");
+                      "CREATE, DROP, DESCRIBE, INSERT, SELECT, UPDATE или DELETE");
 }
 
 /// Разобрать CREATE TABLE.
@@ -595,17 +585,6 @@ Result<StatementPtr> Parser::parse_delete() {
     if (!semicolon.ok()) {
         return semicolon.status();
     }
-    return StatementPtr(std::move(statement));
-}
-
-/// Разобрать EXPLAIN.
-Result<StatementPtr> Parser::parse_explain() {
-    auto inner = parse_statement();
-    if (!inner.ok()) {
-        return inner.status();
-    }
-    auto statement = std::make_unique<ExplainStmt>();
-    statement->statement = std::move(inner).value();
     return StatementPtr(std::move(statement));
 }
 

@@ -191,7 +191,6 @@ void Repl::print_help() const {
                  "  .indexes           список индексов\n"
                  "  .schema [таблица]  DDL таблицы (всех — без аргумента)\n"
                  "  .stats             статистика БД, кэша и последнего запроса\n"
-                 "  .explain on|off    показывать план перед SELECT\n"
                  "  .quit | .exit      выход\n\n"
                  "SQL, который уже работает:\n"
                  "  CREATE TABLE ...;  DROP TABLE ...;  DESCRIBE ...;\n"
@@ -199,7 +198,7 @@ void Repl::print_help() const {
                  "  INSERT INTO ... VALUES (...);\n"
                  "  SELECT ... FROM t [WHERE ...] [ORDER BY ...] [LIMIT ...];\n"
                  "  UPDATE t SET ... [WHERE ...];  DELETE FROM t [WHERE ...];\n"
-                 "  SELECT COUNT(*) FROM t;  EXPLAIN SELECT ...;\n"
+                 "  SELECT COUNT(*) FROM t;\n"
                  "GROUP BY и JOIN появятся на этапе 6.\n";
 }
 
@@ -390,26 +389,6 @@ bool Repl::handle_meta_command(std::string_view command) {
         print_stats();
         return true;
     }
-    if (word == ".explain") {
-        if (argument.empty()) {
-            std::cout << "Показ плана: " << (explain_on_ ? "включён" : "выключен") << '\n';
-            return true;
-        }
-        if (iequals(argument, "on")) {
-            explain_on_ = true;
-            std::cout << "Показ плана: включён\n";
-            return true;
-        }
-        if (iequals(argument, "off")) {
-            explain_on_ = false;
-            std::cout << "Показ плана: выключен\n";
-            return true;
-        }
-        print_error(Status::error(StatusCode::InvalidArgument,
-                                  "использование: .explain on|off"));
-        return true;
-    }
-
     print_error(Status::error(StatusCode::InvalidArgument,
                               std::format("неизвестная мета-команда \"{}\"", trimmed)));
     return true;
@@ -497,14 +476,6 @@ bool Repl::execute_statement_text(std::string_view statement) {
 
         case sql::StatementKind::Select: {
             const auto& select = static_cast<const sql::SelectStmt&>(parsed_statement);
-            if (explain_on_) {
-                auto plan = database_->explain(select);
-                if (!plan.ok()) {
-                    print_error(plan.status());
-                    return false;
-                }
-                std::cout << plan.value();
-            }
             auto result = database_->execute_select(select);
             const double seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -517,23 +488,6 @@ bool Repl::execute_statement_text(std::string_view statement) {
             return true;
         }
 
-        case sql::StatementKind::Explain: {
-            const auto& explain = static_cast<const sql::ExplainStmt&>(parsed_statement);
-            if (explain.statement == nullptr) {
-                print_error(Status::error(StatusCode::Internal, "EXPLAIN без инструкции"));
-                return false;
-            }
-            auto plan = database_->explain(*explain.statement);
-            const double seconds =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            if (!plan.ok()) {
-                print_error(plan.status());
-                return false;
-            }
-            std::cout << plan.value();
-            print_ok("EXPLAIN", seconds);
-            return true;
-        }
     }
 
     print_error(Status::error(StatusCode::NotImplemented, "неизвестный вид инструкции"));

@@ -59,9 +59,6 @@ private:
     /// Разобрать DELETE.
     [[nodiscard]] Result<StatementPtr> parse_delete();
 
-    /// Разобрать EXPLAIN.
-    [[nodiscard]] Result<StatementPtr> parse_explain();
-
     /// Разобрать SELECT.
     [[nodiscard]] Result<StatementPtr> parse_select();
 

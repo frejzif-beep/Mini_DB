@@ -1,6 +1,4 @@
-.explain on
 SELECT name, salary FROM employees WHERE salary >= 100000 ORDER BY salary DESC;
 .stats
 SELECT DISTINCT city FROM employees ORDER BY city;
-.explain off
 .quit

@@ -49,7 +49,7 @@ const std::unordered_map<std::string_view, TokenType>& keywords() {
         {"LIKE", TokenType::Like},           {"BETWEEN", TokenType::Between},
         {"IN", TokenType::In},               {"UPDATE", TokenType::Update},
         {"SET", TokenType::Set},             {"DELETE", TokenType::Delete},
-        {"EXPLAIN", TokenType::Explain},     {"ORDER", TokenType::Order},
+        {"ORDER", TokenType::Order},
         {"BY", TokenType::By},               {"ASC", TokenType::Asc},
         {"DESC", TokenType::Desc},           {"LIMIT", TokenType::Limit},
         {"OFFSET", TokenType::Offset},       {"JOIN", TokenType::Join},

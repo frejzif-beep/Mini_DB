@@ -87,7 +87,6 @@ private:
     ReplOptions options_;
     std::vector<std::string> history_;
     std::unique_ptr<Database> database_;
-    bool explain_on_ = false;
 };
 
 }  // namespace minidb::cli

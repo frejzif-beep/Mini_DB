@@ -242,7 +242,6 @@ enum class StatementKind : std::uint8_t {
     Select,
     Update,
     Delete,
-    Explain,
 };
 
 /// Базовый узел инструкции.
@@ -363,14 +362,6 @@ struct DeleteStmt final : Statement {
 
     std::string table;
     ExprPtr where;
-};
-
-/// `EXPLAIN <инструкция>`.
-struct ExplainStmt final : Statement {
-    /// Вид инструкции.
-    [[nodiscard]] StatementKind kind() const noexcept override { return StatementKind::Explain; }
-
-    StatementPtr statement;
 };
 
 }  // namespace minidb::sql

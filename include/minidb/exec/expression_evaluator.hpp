@@ -65,7 +65,7 @@ using AggregateValues = std::unordered_map<const sql::Expr*, Value>;
 /// Превратить значение в SQL-истину: NULL -> nullopt, числа -> != 0.
 [[nodiscard]] Result<std::optional<bool>> value_truth(const Value& value);
 
-/// Текстовое представление выражения для заголовков и EXPLAIN.
+/// Текстовое представление выражения для заголовков столбцов.
 [[nodiscard]] std::string format_expression(const sql::Expr& expression);
 
 /// Проверка строки на SQL-шаблон `%` и `_` (с учётом UTF-8).

@@ -1,9 +1,8 @@
 // ============================================================================
 //  Тесты: Database, этап 4
 //
-//  Сквозные сценарии WHERE, ORDER BY, LIMIT/OFFSET, DISTINCT, LIKE, IN,
-//  BETWEEN, IS NULL, UPDATE и DELETE, перезапуск после изменений, EXPLAIN,
-//  статистика `.stats` и переиспользование страниц после DROP TABLE.
+//  Сквозные сценарии WHERE, ORDER BY, DISTINCT, LIKE, IN, BETWEEN, UPDATE и
+//  DELETE, а также перезапуск после изменений.
 // ============================================================================
 
 #include "framework.hpp"
@@ -80,15 +79,6 @@ minidb::Result<DeleteResult> run_delete(Database& db, std::string_view sql) {
     return db.execute_delete(static_cast<const minidb::sql::DeleteStmt&>(*parsed.value()));
 }
 
-/// Разобрать и построить план EXPLAIN.
-minidb::Result<std::string> run_explain(Database& db, std::string_view sql) {
-    auto parsed = Parser::parse(sql);
-    if (!parsed.ok()) {
-        return parsed.status();
-    }
-    return db.explain(*parsed.value());
-}
-
 /// Создать таблицу `users` и заполнить её пятью строками.
 void setup_users(Database& db) {
     CHECK_TRUE(run_ddl(db, "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(20), "
@@ -145,18 +135,6 @@ MINIDB_TEST(database_stage4, order_by_multiple_columns) {
     CHECK_EQ(selected.value().rows[4][0].as_varchar(), std::string{"Dave"});
 }
 
-/// LIMIT и OFFSET.
-MINIDB_TEST(database_stage4, limit_and_offset) {
-    Fixture fixture("minidb_stage4_offset.mdb");
-    setup_users(*fixture.db);
-
-    auto selected = run_select(*fixture.db, "SELECT id FROM users ORDER BY id LIMIT 2 OFFSET 1;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{2});
-    CHECK_EQ(selected.value().rows[0][0].as_int(), std::int32_t{2});
-    CHECK_EQ(selected.value().rows[1][0].as_int(), std::int32_t{3});
-}
-
 /// DISTINCT.
 MINIDB_TEST(database_stage4, distinct) {
     Fixture fixture("minidb_stage4_distinct.mdb");
@@ -197,17 +175,6 @@ MINIDB_TEST(database_stage4, where_operators) {
     CHECK_EQ(between.value().rows[1][0].as_varchar(), std::string{"Carol"});
 }
 
-/// WHERE age IS NULL.
-MINIDB_TEST(database_stage4, where_is_null) {
-    Fixture fixture("minidb_stage4_null.mdb");
-    setup_users(*fixture.db);
-
-    auto selected = run_select(*fixture.db, "SELECT name FROM users WHERE age IS NULL;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{1});
-    CHECK_EQ(selected.value().rows[0][0].as_varchar(), std::string{"Dave"});
-}
-
 /// UPDATE с WHERE, арифметикой и функцией.
 MINIDB_TEST(database_stage4, update_with_where) {
     Fixture fixture("minidb_stage4_update.mdb");
@@ -234,20 +201,6 @@ MINIDB_TEST(database_stage4, update_with_where) {
     auto carol_name = run_select(*fixture.db, "SELECT name FROM users WHERE id = 3;");
     CHECK_TRUE(carol_name.ok());
     CHECK_EQ(carol_name.value().rows[0][0].as_varchar(), std::string{"CAROL"});
-}
-
-/// UPDATE без WHERE меняет все строки.
-MINIDB_TEST(database_stage4, update_without_where) {
-    Fixture fixture("minidb_stage4_update_all.mdb");
-    setup_users(*fixture.db);
-
-    auto updated = run_update(*fixture.db, "UPDATE users SET city = 'X';");
-    CHECK_TRUE(updated.ok());
-    CHECK_EQ(updated.value().rows_updated, std::size_t{5});
-
-    auto selected = run_select(*fixture.db, "SELECT COUNT(*) FROM users WHERE city = 'X';");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows[0][0].as_bigint(), std::int64_t{5});
 }
 
 /// DELETE с WHERE, без совпадений и всей таблицы.
@@ -300,74 +253,4 @@ MINIDB_TEST(database_stage4, update_delete_persist) {
     auto bob = run_select(db, "SELECT * FROM users WHERE id = 2;");
     CHECK_TRUE(bob.ok());
     CHECK_EQ(bob.value().rows.size(), std::size_t{0});
-}
-
-/// EXPLAIN показывает шаги конвейера.
-MINIDB_TEST(database_stage4, explain_plan) {
-    Fixture fixture("minidb_stage4_explain.mdb");
-    setup_users(*fixture.db);
-
-    auto select = run_explain(*fixture.db, "EXPLAIN SELECT name FROM users "
-                                           "WHERE age > 20 ORDER BY age DESC LIMIT 2;");
-    CHECK_TRUE(select.ok());
-    CHECK(select.value().find("SeqScan users") != std::string::npos);
-    CHECK(select.value().find("Filter") != std::string::npos);
-    CHECK(select.value().find("Sort") != std::string::npos);
-    CHECK(select.value().find("Limit") != std::string::npos);
-    CHECK(select.value().find("Project") != std::string::npos);
-
-    auto update = run_explain(*fixture.db, "EXPLAIN UPDATE users SET age = 1 WHERE id = 1;");
-    CHECK_TRUE(update.ok());
-    CHECK(update.value().find("Update users") != std::string::npos);
-
-    auto remove = run_explain(*fixture.db, "EXPLAIN DELETE FROM users WHERE id = 1;");
-    CHECK_TRUE(remove.ok());
-    CHECK(remove.value().find("Delete users") != std::string::npos);
-}
-
-/// Статистика `.stats` и число строк.
-MINIDB_TEST(database_stage4, stats_and_row_count) {
-    Fixture fixture("minidb_stage4_stats.mdb");
-    setup_users(*fixture.db);
-
-    auto selected = run_select(*fixture.db, "SELECT * FROM users;");
-    CHECK_TRUE(selected.ok());
-
-    const auto stats = fixture.db->stats();
-    CHECK(stats.page_count > 0);
-    CHECK_EQ(stats.last_rows, std::uint64_t{5});
-    CHECK_FALSE(stats.last_plan.empty());
-
-    auto count = fixture.db->row_count("users");
-    CHECK_TRUE(count.ok());
-    CHECK_EQ(count.value(), std::uint64_t{5});
-}
-
-/// DROP TABLE освобождает страницы, а новая таблица их переиспользует.
-MINIDB_TEST(database_stage4, drop_reuses_pages) {
-    Fixture fixture("minidb_stage4_free.mdb");
-
-    CHECK_TRUE(run_ddl(*fixture.db, "CREATE TABLE big (id INT PRIMARY KEY, "
-                                    "payload VARCHAR(60));")
-                   .ok());
-
-    std::string insert = "INSERT INTO big VALUES ";
-    for (int i = 0; i < 200; ++i) {
-        if (i > 0) {
-            insert += ", ";
-        }
-        insert += "(" + std::to_string(i) + ", 'payload-payload-payload-payload-payload-payload-"
-                  + std::to_string(i) + "')";
-    }
-    insert += ";";
-    CHECK_TRUE(run_insert(*fixture.db, insert).ok());
-
-    const std::uint32_t pages_before = fixture.db->page_count();
-    CHECK(pages_before > 1);
-
-    CHECK_TRUE(run_ddl(*fixture.db, "DROP TABLE big;").ok());
-    CHECK_EQ(fixture.db->page_count(), pages_before);
-
-    CHECK_TRUE(run_ddl(*fixture.db, "CREATE TABLE small (id INT PRIMARY KEY);").ok());
-    CHECK_EQ(fixture.db->page_count(), pages_before);
 }

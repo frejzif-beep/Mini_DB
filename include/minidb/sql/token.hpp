@@ -64,7 +64,6 @@ enum class TokenType : std::uint8_t {
     Update,
     Set,
     Delete,
-    Explain,
     Order,
     By,
     Asc,
