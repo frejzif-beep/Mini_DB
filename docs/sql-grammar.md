@@ -26,8 +26,7 @@ statement      := create_table
                 | insert
                 | select
                 | update
-                | delete
-                | explain ;
+                | delete ;
 
 create_table   := CREATE TABLE name '(' column_def (',' column_def)* ')' ;
 
@@ -87,8 +86,6 @@ update         := UPDATE name SET assignment (',' assignment)* [ WHERE expressio
 assignment     := name '=' expression ;
 
 delete         := DELETE FROM name [ WHERE expression ] ;
-
-explain        := EXPLAIN statement ;
 ```
 
 Примечания:
@@ -97,7 +94,6 @@ explain        := EXPLAIN statement ;
 - `ORDER BY` может содержать несколько ключей; по умолчанию — `ASC`.
 - `LIMIT` и `OFFSET` — неотрицательные целые; `LIMIT` указывается раньше
   `OFFSET`. `LIMIT 0` возвращает пустой результат.
-- `EXPLAIN` принимает любую инструкцию, включая `SELECT`, `UPDATE` и `DELETE`.
 - `UPDATE`/`DELETE` без `WHERE` обрабатывают все строки таблицы.
 - `CREATE INDEX` строит индекс по одной колонке; `CREATE UNIQUE INDEX`
   дополнительно запрещает повторяющиеся значения. Для `PRIMARY KEY` и `UNIQUE`
@@ -279,12 +275,6 @@ FROM departments d LEFT JOIN employees e ON d.id = e.dept_id;
 
 SELECT COUNT(*), SUM(salary), AVG(salary), MIN(salary), MAX(salary)
 FROM employees;
-
--- EXPLAIN покажет IndexScan, если индекс подходит
-EXPLAIN SELECT name FROM employees WHERE id = 1;
-EXPLAIN SELECT name FROM employees WHERE salary > 100000 ORDER BY salary DESC;
-EXPLAIN SELECT d.name, COUNT(*) FROM employees e JOIN departments d
-    ON e.dept_id = d.id GROUP BY d.name;
 ```
 
 ---

@@ -9,14 +9,14 @@ B+Tree-индексы, транзакции с WAL и восстановлени
 
 - Сборка проекта через CMake, библиотека ядра `minidb_core` и клиент `minidb.exe`.
 - Модуль `common`: коды ошибок `Status`, `Result<T>`, типы `TypeId`, значения `Value`,
-  потокобезопасный логгер с уровнями, преобразования типов, byte I/O и CRC32.
+  преобразования типов и byte I/O.
 - SQL-фронтенд: лексер, парсер рекурсивным спуском, AST для `CREATE TABLE`, `DROP TABLE`,
-  `DESCRIBE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `EXPLAIN` и выражений;
+  `DESCRIBE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE` и выражений;
   ошибки с кодом, строкой, позицией и `^`.
 - Каталог таблиц: `CREATE TABLE` / `DROP TABLE` / `DESCRIBE`, проверки DDL,
   `DEFAULT`, `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `VARCHAR(n)`.
-- **Storage engine:** файл `*.mdb`, страницы 4 КБ, slotted-страницы, CRC32,
-  `DiskManager`, буферный пул с Clock-вытеснением, `TableHeap`, `FreeSpaceMap`,
+- **Storage engine:** файл `*.mdb`, страницы 4 КБ, slotted-страницы,
+  `DiskManager`, буферный пул с Clock-вытеснением, `TableHeap`,
   free list и переиспользование страниц после `DROP TABLE`.
 - **Персистентность:** каталог и строки сохраняются в файл и читаются после
   перезапуска процесса. `INSERT`, `UPDATE` и `DELETE` меняют данные на диске.
@@ -24,10 +24,8 @@ B+Tree-индексы, транзакции с WAL и восстановлени
   `IS NULL`, `LIKE`/`NOT LIKE`, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`),
   `ORDER BY` по нескольким колонкам, `LIMIT/OFFSET`, `DISTINCT`, `UPDATE` и
   `DELETE`, функции `LOWER`, `UPPER`, `LENGTH`, `ABS`.
-- **`Binder` и `EXPLAIN`:** проверка колонок и типов до выполнения, дерево плана
-  (`SeqScan`, `IndexScan`, `Filter`, `Project`, `Sort`, `Distinct`, `Limit`,
-  `Update`, `Delete`), `.stats` с временем, страницами и попаданиями в кэш,
-  `.explain on|off`.
+- **`Binder`:** проверка колонок и типов до выполнения; `.stats` с временем,
+  страницами и попаданиями в кэш.
 - **B+Tree-индексы:** дисковые узлы в страницах, точечный и диапазонный поиск,
   `CREATE [UNIQUE] INDEX` / `DROP INDEX`, авто-индексы для `PRIMARY KEY` и
   `UNIQUE`, проверка уникальности, обслуживание индексов при
@@ -37,9 +35,9 @@ B+Tree-индексы, транзакции с WAL и восстановлени
   таблиц и `t.col`, `ORDER BY` по агрегату.
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
   `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.indexes`,
-  `.stats`, `.explain`, `.quit`; режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 241 unit-тест на `Status`, `Result`, `Value`,
-  `TypeId`, логирование, лексер, парсер, схему, каталог, DDL, страницы,
+  `.stats`, `.quit`; режимы `-c` и `-f`.
+- Тестовый микро-фреймворк и 98 unit-тестов на `Status`, `Result`, `Value`,
+  `TypeId`, лексер, парсер, схему, каталог, DDL, страницы,
   DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
   вычислитель выражений, B+Tree, агрегаты, JOIN и Database.
 
@@ -177,12 +175,7 @@ OK  INSERT employees  ·  строк вставлено 5  ·  0.000 c
 +-------+--------+
 OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ...
-Limit 2 Offset 0
-└─ Sort (salary DESC)
-   └─ Project [name]
-      └─ Filter ((salary > 100000))
-         └─ SeqScan employees
-OK  EXPLAIN  ·  0.000 c
+OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 ```
 
 Повторный запуск на том же файле читает изменённые данные:
@@ -191,14 +184,13 @@ OK  EXPLAIN  ·  0.000 c
 build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_reopen.sql
 ```
 
-Сессия с планом и статистикой:
+Сессия со статистикой:
 
 ```bat
 build-mingw\minidb.exe --no-color data\stage4.mdb < tests\sql\stage4_repl_input.txt
 ```
 
-`.explain on` показывает план перед каждым `SELECT`, `.stats` печатает число
-страниц, размер пула, hit rate, время последнего запроса и его план.
+`.stats` печатает число страниц, размер пула, hit rate и время последнего запроса.
 
 ### Скрипт этапа 5: индексы и IndexScan
 
@@ -210,18 +202,14 @@ build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_demo.sql
 ```
 OK  CREATE TABLE orders  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
 OK  INSERT orders  ·  строк вставлено 5  ·  0.001 c
-Project [*]
-└─ Filter ((id = 3))
-   └─ IndexScan orders using idx_orders_id
-OK  EXPLAIN  ·  0.000 c
 ...
 OK  CREATE INDEX idx_orders_customer  ·  колонка customer  ·  обычный  ·  0.001 c
 ...
 OK  DROP INDEX idx_orders_amount  ·  таблица orders  ·  0.001 c
 ```
 
-Индекс `PRIMARY KEY` создаётся автоматически; `EXPLAIN` показывает `IndexScan`,
-пока индекс существует, и возвращается к `SeqScan` после `DROP INDEX`.
+Индекс `PRIMARY KEY` создаётся автоматически, а `CREATE [UNIQUE] INDEX` добавляет
+индекс по нужной колонке; поиск использует индекс, пока тот существует.
 Проверка уникальности демонстрируется отдельным скриптом с ожидаемой ошибкой:
 
 ```bat
@@ -254,11 +242,6 @@ build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_demo.sql
 ```
 
 ```
-Project [e.name, d.name]
-└─ Join departments ON ((e.dept_id = d.id))
-   └─ SeqScan employees
-   └─ SeqScan departments
-OK  EXPLAIN  ·  0.000 c
 +--------+--------+
 | e.name | d.name |
 +--------+--------+
@@ -285,7 +268,7 @@ OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
 build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_reopen.sql
 ```
 
-План и статистика в REPL:
+Статистика в REPL:
 
 ```bat
 build-mingw\minidb.exe --no-color data\stage6.mdb < tests\sql\stage6_repl_input.txt
@@ -350,9 +333,9 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 ## Структура проекта
 
 ```
-include/minidb/   заголовки (common, sql, exec, catalog, storage, index, txn, recovery)
+include/minidb/   заголовки (common, sql, exec, catalog, storage, index)
 src/              реализация тех же подсистем + cli/ и main.cpp
-tests/            framework.hpp, unit/, integration/, recovery/, sql/
+tests/            framework.hpp, unit/, sql/
 bench/            бенчмарки
 docs/             архитектура, грамматика SQL, формат хранения
 scripts/          build.bat, test.bat

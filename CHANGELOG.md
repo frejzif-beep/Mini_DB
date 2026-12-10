@@ -1248,3 +1248,85 @@ build-werror-stage6\minidb_tests.exe
 
 **Этап 7 — транзакции, WAL и восстановление:** `BEGIN/COMMIT/ROLLBACK`,
 журнал упреждающей записи, `CHECKPOINT`, redo/undo при открытии БД.
+
+---
+
+## Срез курсовой — базовая СУБД (2026-12-10) — готово
+
+### Коротко
+
+Проект приведён к «базовой СУБД» для курсовой: остаются хранение на диске,
+SQL (DDL/DML), `WHERE`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, агрегаты,
+`GROUP BY`/`HAVING`, `JOIN` и B+Tree-индексы. Убраны самые «тяжёлые» и
+необязательные части: `EXPLAIN`, контроль целостности страниц (CRC32/checksum),
+модуль логирования и `FreeSpaceMap`. Тесты сокращены с 241 до 98.
+
+### Что сделано
+
+1. **Удалён `EXPLAIN`.** Из лексера/парсера/AST/`Database`/REPL убраны
+   `EXPLAIN`, `ExplainStmt`, `StatementKind::Explain`, `Database::explain`,
+   команда `.explain on|off` и дерево плана. Обычные `SELECT`/`UPDATE`/`DELETE`
+   работают как раньше; `.stats` по-прежнему печатает время и страницы.
+2. **Удалён контроль целостности (CRC32/checksum).** Убраны `checksum.hpp/.cpp`,
+   методы `Page::checksum/set_checksum`, `DiskManager::verify_checksum` и поле
+   `kPageChecksumOffset`. Формат страницы не изменился — 4 байта на месте
+   checksum остаются зарезервированными.
+3. **Удалён модуль логирования.** Убраны `logging.hpp/.cpp`, флаг `--log-level`,
+   `parse_level/set_level` и отладочные вызовы; ошибки при закрытии БД просто
+   игнорируются.
+4. **Удалён `FreeSpaceMap`.** Поиск страницы с местом теперь идёт линейным
+   сканированием цепочки `next_page_id` в `TableHeap::insert_tuple`.
+5. **Сокращены тесты.** С 241 до 98: по каждому модулю оставлены
+   representative-тесты и сквозные сценарии `Database`.
+
+### Новые и изменённые файлы
+
+| Файл | Что изменилось |
+|------|----------------|
+| `src/exec/database.cpp`, `include/minidb/exec/database.hpp` | удалён `explain` и помощники плана |
+| `src/sql/*`, `include/minidb/sql/*` | убраны `EXPLAIN` (token, lexer, parser, ast) |
+| `src/cli/repl.cpp`, `include/minidb/cli/repl.hpp` | убрана команда `.explain`, флаг `explain_on_` |
+| `src/exec/ddl_executor.cpp` | убран `case Explain` |
+| `src/storage/disk_manager.cpp`, `page.cpp`, `include/minidb/storage/*` | убран checksum |
+| `src/storage/table_heap.cpp`, `include/minidb/storage/table_heap.hpp` | линейный поиск места |
+| `src/main.cpp` | убран `--log-level` |
+| удалены | `logging.hpp/.cpp`, `checksum.hpp/.cpp`, `free_space_map.hpp/.cpp`, `test_logging.cpp` |
+| `tests/unit/*` | тесты сокращены до 98 |
+| `tests/sql/*` | из демо убран `EXPLAIN` |
+
+### Как проверить
+
+```bat
+scripts\test.bat
+```
+
+Ожидаемо: `Итого: 98 пройдено, 0 провалено`, затем `Все тесты пройдены.`
+
+Строгая сборка:
+
+```bat
+cmake -S . -B build-werror-stage6 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DMINIDB_WERROR=ON
+cmake --build build-werror-stage6 -j
+build-werror-stage6\minidb_tests.exe
+```
+
+### Решения и почему так
+
+- **Резали по «боли», а не по строкам.** Самые сложные и наименее нужные для
+  курсовой части — план запроса, checksum и карта свободного места — убраны
+  целиком; функциональность SQL сохранена.
+- **Формат файла не менялся.** Поле checksum оставлено зарезервированным, чтобы
+  старые файлы БД читались без миграции.
+- **Тесты сокращены, а не удалены полностью.** Оставлены representative-тесты
+  на каждый модуль и сквозные сценарии, чтобы проект оставался проверяемым.
+
+### Ограничения среза
+
+- Нет `EXPLAIN`, контроля целостности страниц, логирования.
+- Нет транзакций, WAL, блокировок и многопользовательского режима.
+- Данные сохраняются при штатном закрытии БД; crash-safety нет.
+
+### Что дальше
+
+При необходимости: транзакции и WAL (этап 7), блокировки (этап 8),
+бенчмарки и финальная документация (этапы 9–10).
