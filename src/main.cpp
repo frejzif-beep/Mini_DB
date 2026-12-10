@@ -1,11 +1,10 @@
 //  MiniDB — точка входа CLI
 //
 //  Разбирает аргументы командной строки (--help, --version, --create,
-//  -c/-f, --log-level, --buffer-pool-size), проверяет их сочетания,
+//  -c/-f, --buffer-pool-size), проверяет их сочетания,
 //  открывает файл БД через REPL и возвращает коды 0/1/2/3.
 
 #include "minidb/cli/repl.hpp"
-#include "minidb/common/logging.hpp"
 #include "minidb/common/result.hpp"
 #include "minidb/common/status.hpp"
 #include "minidb/version.hpp"
@@ -39,7 +38,6 @@ enum class ExitCode : int {
 /// Разобранные аргументы командной строки.
 struct Options {
     std::string db_path;
-    std::string log_level = "info";
     std::string command;
     std::string script;
     std::size_t buffer_pool_mb = 64;
@@ -60,7 +58,6 @@ void print_usage(std::ostream& out) {
            "      --create             создать новый файл БД\n"
            "  -c, --command <SQL>      выполнить один SQL-запрос и выйти\n"
            "  -f, --file <путь>        выполнить SQL-скрипт и выйти\n"
-           "  -l, --log-level <уровень>  error | warn | info | debug (по умолчанию info)\n"
            "      --buffer-pool-size <МБ>  размер буферного кэша (по умолчанию 64)\n"
            "      --no-color           отключить цветной вывод\n\n"
            "Примеры:\n"
@@ -106,7 +103,7 @@ minidb::Result<Options> parse_args(int argc, char** argv) {
     Options options;
     bool db_path_set = false;
 
-    // Взять значение следующего аргумента (для флагов вида "--log-level debug").
+    // Взять значение следующего аргумента (для флагов вида "-c SQL").
     auto require_value = [&](int& index, std::string_view flag) -> minidb::Result<std::string> {
         if (index + 1 >= argc) {
             return minidb::Status::error(minidb::StatusCode::InvalidArgument,
@@ -133,19 +130,6 @@ minidb::Result<Options> parse_args(int argc, char** argv) {
         }
         if (arg == "--no-color") {
             options.color = false;
-            continue;
-        }
-
-        if (arg == "-l" || arg == "--log-level") {
-            auto value = require_value(i, arg);
-            if (!value.ok()) {
-                return value.status();
-            }
-            options.log_level = std::move(value).value();
-            continue;
-        }
-        if (arg.starts_with("--log-level=")) {
-            options.log_level = std::string(arg.substr(std::string_view{"--log-level="}.size()));
             continue;
         }
 
@@ -234,7 +218,7 @@ minidb::Result<Options> parse_args(int argc, char** argv) {
 
 }  // namespace
 
-/// Точка входа: разобрать аргументы, настроить логгер, выполнить режим.
+/// Точка входа: разобрать аргументы и выполнить режим.
 int main(int argc, char** argv) {
     const auto parsed = parse_args(argc, argv);
     if (!parsed.ok()) {
@@ -254,19 +238,6 @@ int main(int argc, char** argv) {
         print_usage(std::cout);
         return static_cast<int>(ExitCode::Ok);
     }
-
-    const auto level = minidb::log::parse_level(options.log_level);
-    if (!level.has_value()) {
-        std::cerr << "ОШИБКА E-ARG-01: неизвестный уровень логирования \"" << options.log_level
-                  << "\". Допустимо: error, warn, info, debug.\n";
-        return static_cast<int>(ExitCode::UsageError);
-    }
-    minidb::log::set_level(*level);
-
-    minidb::log::debug("файл БД: {}", options.db_path);
-    minidb::log::debug("буферный пул: {} МБ", options.buffer_pool_mb);
-    minidb::log::debug("цветной вывод: {}", options.color ? "да" : "нет");
-    minidb::log::debug("интерактивный ввод: {}", stdin_is_tty() ? "да" : "нет");
 
     minidb::cli::ReplOptions repl_options;
     repl_options.db_path = options.db_path;
