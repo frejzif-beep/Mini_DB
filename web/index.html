@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MiniDB — консоль</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>MiniDB</h1>
+    <span id="dbinfo" class="muted"></span>
+  </header>
+
+  <main>
+    <aside id="sidebar">
+      <h2>Таблицы</h2>
+      <ul id="tables" class="tables"></ul>
+    </aside>
+
+    <section id="workspace">
+      <div id="examples" class="examples"></div>
+      <textarea id="sql" spellcheck="false"
+        placeholder="Введите SQL-запрос и нажмите «Выполнить»…"></textarea>
+      <div class="toolbar">
+        <button id="run" class="primary">Выполнить (Ctrl+Enter)</button>
+        <button id="reset">Сбросить БД</button>
+        <span id="status" class="muted"></span>
+      </div>
+      <div id="output"></div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

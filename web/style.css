@@ -1,0 +1,128 @@
+:root {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --border: #d7dbe0;
+  --text: #1f2328;
+  --muted: #6b7280;
+  --accent: #2f6fed;
+  --error: #c0392b;
+  --ok: #1a7f37;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+header h1 { margin: 0; font-size: 20px; }
+
+main {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  gap: 16px;
+  padding: 16px 20px;
+  align-items: start;
+}
+
+aside, #workspace {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+}
+
+aside h2 { margin: 0 0 10px; font-size: 15px; }
+
+.muted { color: var(--muted); font-size: 13px; }
+
+.tables { list-style: none; margin: 0; padding: 0; }
+
+.tables li { padding: 6px 0; border-bottom: 1px dashed var(--border); }
+.tables li:last-child { border-bottom: none; }
+
+.tables .cols { display: block; margin-top: 2px; font-size: 12px; }
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: #fff;
+  border-radius: 6px;
+  padding: 5px 10px;
+}
+
+button:hover { border-color: var(--accent); }
+
+button.link {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+button.primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.examples { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.examples button { font-size: 12px; }
+
+textarea {
+  width: 100%;
+  min-height: 120px;
+  resize: vertical;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 14px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.toolbar { display: flex; align-items: center; gap: 12px; margin: 10px 0; }
+
+#output { overflow-x: auto; }
+
+#output table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+}
+
+#output th, #output td {
+  border: 1px solid var(--border);
+  padding: 5px 9px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+#output th { background: #eef1f5; }
+
+#output td.null { color: var(--muted); font-style: italic; }
+
+.error { color: var(--error); font-weight: 600; white-space: pre-wrap; }
+.ok { color: var(--ok); font-weight: 600; }
+
+pre {
+  background: #f0f2f5;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  overflow-x: auto;
+  font-size: 13px;
+}
