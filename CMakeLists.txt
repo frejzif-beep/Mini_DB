@@ -27,7 +27,6 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(MINIDB_BUILD_TESTS "Собирать unit/integration тесты" ON)
-option(MINIDB_BUILD_BENCH "Собирать бенчмарки" OFF)
 option(MINIDB_WERROR "Считать предупреждения компилятора ошибками" OFF)
 option(MINIDB_ENABLE_SANITIZERS "Включить ASan/UBSan (GCC/Clang)" OFF)
 
@@ -92,6 +91,9 @@ if(MINIDB_CORE_SOURCES)
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
     )
     target_link_libraries(minidb_core PUBLIC minidb_warnings)
+    if(WIN32)
+        target_link_libraries(minidb_core PUBLIC ws2_32)
+    endif()
     set_target_properties(minidb_core PROPERTIES
         OUTPUT_NAME "minidb_core"
         CXX_STANDARD 20
@@ -137,17 +139,6 @@ if(MINIDB_BUILD_TESTS)
     endif()
 endif()
 
-# --- Бенчмарки ---------------------------------------------------------
-if(MINIDB_BUILD_BENCH)
-    file(GLOB MINIDB_BENCH_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/bench/*.cpp"
-    )
-    if(MINIDB_BENCH_SOURCES AND TARGET minidb_core)
-        add_executable(minidb_bench ${MINIDB_BENCH_SOURCES})
-        target_link_libraries(minidb_bench PRIVATE minidb_core)
-    endif()
-endif()
-
 # ---------------------------------------------------------------------
 #  Итоговая сводка конфигурации
 # ---------------------------------------------------------------------
@@ -158,7 +149,7 @@ message(STATUS "  C++ стандарт : ${CMAKE_CXX_STANDARD}")
 message(STATUS "  Компилятор   : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 message(STATUS "  Тип сборки   : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Тесты        : ${MINIDB_BUILD_TESTS}")
-message(STATUS "  Бенчмарки    : ${MINIDB_BUILD_BENCH}")
 message(STATUS "  Werror       : ${MINIDB_WERROR}")
 message(STATUS "  Санитайзеры  : ${MINIDB_ENABLE_SANITIZERS}")
 message(STATUS "  Исходников ядра: ${MINIDB_CORE_SOURCES_COUNT}")
+

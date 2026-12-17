@@ -7,10 +7,12 @@
 #include "minidb/cli/repl.hpp"
 #include "minidb/common/result.hpp"
 #include "minidb/common/status.hpp"
+#include "minidb/server/web_server.hpp"
 #include "minidb/version.hpp"
 
 #include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <format>
 #include <iostream>
@@ -45,6 +47,8 @@ struct Options {
     bool show_version = false;
     bool create_db = false;
     bool color = true;
+    bool serve = false;
+    std::uint16_t port = 8080;
 };
 
 /// Напечатать справку по использованию.
@@ -59,7 +63,9 @@ void print_usage(std::ostream& out) {
            "  -c, --command <SQL>      выполнить один SQL-запрос и выйти\n"
            "  -f, --file <путь>        выполнить SQL-скрипт и выйти\n"
            "      --buffer-pool-size <МБ>  размер буферного кэша (по умолчанию 64)\n"
-           "      --no-color           отключить цветной вывод\n\n"
+           "      --no-color           отключить цветной вывод\n"
+           "      --serve              запустить веб-интерфейс (http://127.0.0.1)\n"
+           "      --port <номер>       порт веб-интерфейса (по умолчанию 8080)\n\n"
            "Примеры:\n"
            "  minidb --version\n"
            "  minidb data/shop.mdb\n"
@@ -130,6 +136,39 @@ minidb::Result<Options> parse_args(int argc, char** argv) {
         }
         if (arg == "--no-color") {
             options.color = false;
+            continue;
+        }
+        if (arg == "--serve") {
+            options.serve = true;
+            continue;
+        }
+        if (arg == "--port") {
+            auto value = require_value(i, arg);
+            if (!value.ok()) {
+                return value.status();
+            }
+            auto parsed = parse_positive_size(value.value(), arg);
+            if (!parsed.ok()) {
+                return parsed.status();
+            }
+            if (parsed.value() > 65535) {
+                return minidb::Status::error(minidb::StatusCode::InvalidArgument,
+                                             "--port: номер порта больше 65535");
+            }
+            options.port = static_cast<std::uint16_t>(parsed.value());
+            continue;
+        }
+        if (arg.starts_with("--port=")) {
+            const auto text = arg.substr(std::string_view{"--port="}.size());
+            auto parsed = parse_positive_size(text, "--port");
+            if (!parsed.ok()) {
+                return parsed.status();
+            }
+            if (parsed.value() > 65535) {
+                return minidb::Status::error(minidb::StatusCode::InvalidArgument,
+                                             "--port: номер порта больше 65535");
+            }
+            options.port = static_cast<std::uint16_t>(parsed.value());
             continue;
         }
 
@@ -208,6 +247,10 @@ minidb::Result<Options> parse_args(int argc, char** argv) {
         return minidb::Status::error(minidb::StatusCode::InvalidArgument,
                                      "--create требует путь к файлу БД");
     }
+    if (options.serve && options.db_path.empty()) {
+        return minidb::Status::error(minidb::StatusCode::InvalidArgument,
+                                     "--serve требует путь к файлу БД");
+    }
     if ((!options.command.empty() || !options.script.empty()) && options.db_path.empty()) {
         return minidb::Status::error(minidb::StatusCode::InvalidArgument,
                                      "для -c/-f требуется путь к файлу БД");
@@ -237,6 +280,22 @@ int main(int argc, char** argv) {
     if (options.show_help || options.db_path.empty()) {
         print_usage(std::cout);
         return static_cast<int>(ExitCode::Ok);
+    }
+
+    if (options.serve) {
+        minidb::server::WebServerOptions server_options;
+        server_options.db_path = options.db_path;
+        server_options.create = options.create_db;
+        server_options.buffer_pool_mb = options.buffer_pool_mb;
+        server_options.port = options.port;
+
+        minidb::server::WebServer server(std::move(server_options));
+        const minidb::Status opened = server.open_database();
+        if (!opened.ok()) {
+            std::cerr << "ОШИБКА " << opened.to_string() << '\n';
+            return static_cast<int>(ExitCode::DbError);
+        }
+        return server.run();
     }
 
     minidb::cli::ReplOptions repl_options;
