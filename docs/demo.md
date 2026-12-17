@@ -164,10 +164,10 @@ build-mingw\minidb_tests.exe
 
 ```
 ...
-Итого: 98 пройдено, 0 провалено (3573 ms)
+Итого: 40 пройдено, 0 провалено (3573 ms)
 ```
 
-**Что сказать:** «98 тестов на модули и сквозные сценарии: JOIN, `GROUP BY`/
+**Что сказать:** «40 тестов на модули и сквозные сценарии: JOIN, `GROUP BY`/
 `HAVING`, `LEFT JOIN` с `NULL`, глобальные агрегаты, индексы, DML и перезапуск».
 
 ---
@@ -181,7 +181,7 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 ```
 [ RUN      ] storage_stress.insert_100k_and_reopen
 [       OK ] storage_stress.insert_100k_and_reopen (2632 ms)
-Итого: 1 пройдено, 0 провалено, 97 пропущено (2632 ms)
+Итого: 1 пройдено, 0 провалено, 39 пропущено (2632 ms)
 ```
 
 Тест вставляет 100 000 строк, закрывает файл, открывает его снова и проверяет
@@ -204,7 +204,7 @@ cmake --build build-werror-stage6 -j
 build-werror-stage6\minidb_tests.exe
 ```
 
-Ожидаемо: сборка без предупреждений и `98 пройдено, 0 провалено`.
+Ожидаемо: сборка без предупреждений и `40 пройдено, 0 провалено`.
 
 **Что сказать:** «Флаг `MINIDB_WERROR=ON` превращает любое предупреждение
 компилятора в ошибку. Release-сборка проходит — код чистый».
@@ -220,7 +220,7 @@ build-werror-stage6\minidb_tests.exe
    считает JOIN и агрегаты.
 4. `data\stage6.mdb < tests\sql\stage6_repl_input.txt` — 25 секунд: `.stats`.
 5. `--filter=storage_stress` — 10 секунд: 100 000 строк и перезапуск.
-6. `scripts\test.bat` — 30 секунд: 98 тестов, все зелёные.
+6. `scripts\test.bat` — 30 секунд: 40 тестов, все зелёные.
 7. Показать `CHANGELOG.md`, `docs/sql-grammar.md`, `docs/storage-format.md` —
    30 секунд.
 
@@ -232,6 +232,6 @@ build-werror-stage6\minidb_tests.exe
 
 - Нет `RIGHT JOIN`/`FULL JOIN`, `UNION` и `COUNT(DISTINCT ...)`.
 - Нет cost-based оптимизатора и выбора порядка join по статистике.
-- Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill` —
-  этап 7. При штатном закрытии данные и индексы сохраняются.
+- Нет транзакций и WAL: `BEGIN/COMMIT/ROLLBACK` и восстановление после `kill`
+  не реализованы. При штатном закрытии данные и индексы сохраняются.
 - Подзапросы, `CAST` и `DATE/TIMESTAMP` пока не поддерживаются.

@@ -283,7 +283,6 @@ FROM employees;
 
 - `RIGHT JOIN` и `FULL JOIN`, `UNION`.
 - `COUNT(DISTINCT ...)`.
-- `BEGIN`/`COMMIT`/`ROLLBACK` — этап 7.
 - Подзапросы (`IN (SELECT ...)`, скалярные), `CAST`, `DATE`/`TIMESTAMP`.
 - `ALTER TABLE`, `VIEW`, `TRIGGER`, хранимые процедуры.
 
