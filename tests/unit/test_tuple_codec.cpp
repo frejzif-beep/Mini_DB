@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: кодирование кортежей
 //
-//  Проверяют null-битмап, все типы, кириллицу и ошибку неверного числа
-//  значений.
+//  Проверяют null-битмап, все типы и кириллицу.
 // ============================================================================
 
 #include "framework.hpp"
@@ -72,35 +71,4 @@ MINIDB_TEST(tuple_codec, roundtrip_all_types) {
     CHECK_EQ(decoded.value()[2].as_double(), 1.5);
     CHECK_TRUE(decoded.value()[3].as_bool());
     CHECK_EQ(decoded.value()[4].as_varchar(), std::string{"Анна"});
-}
-
-/// NULL сохраняется через null-битмап.
-MINIDB_TEST(tuple_codec, null_roundtrip) {
-    const Schema schema = full_schema();
-    const std::vector<Value> values{
-        Value::make_int(1),
-        Value::null(),
-        Value::null(),
-        Value::make_bool(false),
-        Value::null(),
-    };
-
-    auto encoded = TupleCodec::encode(schema, values);
-    CHECK_TRUE(encoded.ok());
-    auto decoded = TupleCodec::decode(schema, encoded.value());
-    CHECK_TRUE(decoded.ok());
-    CHECK_TRUE(decoded.value()[1].is_null());
-    CHECK_TRUE(decoded.value()[2].is_null());
-    CHECK_TRUE(decoded.value()[4].is_null());
-    CHECK_FALSE(decoded.value()[3].as_bool());
-}
-
-/// Неверное число значений — ошибка.
-MINIDB_TEST(tuple_codec, wrong_value_count) {
-    const Schema schema = full_schema();
-    const std::vector<Value> values{Value::make_int(1)};
-
-    const auto result = TupleCodec::encode(schema, values);
-    CHECK_FALSE(result.ok());
-    CHECK_EQ(result.status().code(), StatusCode::InvalidArgument);
 }

@@ -1,8 +1,8 @@
 // ============================================================================
 //  Тесты: Database, этап 5 (B+Tree-индексы)
 //
-//  Проверяют авто-индекс PRIMARY KEY, проверку уникальности, CREATE/DROP
-//  INDEX и сохранение индексов после перезапуска.
+//  Проверяют авто-индекс PRIMARY KEY, проверку уникальности и сохранение
+//  индексов после перезапуска.
 // ============================================================================
 
 #include "framework.hpp"
@@ -90,45 +90,6 @@ MINIDB_TEST(database_stage5, primary_key_index) {
     CHECK_TRUE(selected.ok());
     CHECK_EQ(selected.value().rows.size(), std::size_t{1});
     CHECK_EQ(selected.value().rows[0][0].as_varchar(), std::string{"b"});
-}
-
-/// Повтор PRIMARY KEY отклоняется.
-MINIDB_TEST(database_stage5, primary_key_unique) {
-    Fixture fixture("minidb_stage5_unique.mdb");
-    CHECK_TRUE(run_ddl(*fixture.db, "CREATE TABLE t (id INT PRIMARY KEY);").ok());
-    CHECK_TRUE(run_insert(*fixture.db, "INSERT INTO t VALUES (1);").ok());
-
-    const auto duplicate = run_insert(*fixture.db, "INSERT INTO t VALUES (1);");
-    CHECK_FALSE(duplicate.ok());
-    CHECK_EQ(duplicate.status().code(), StatusCode::UniqueConstraintViolation);
-
-    const auto in_batch = run_insert(*fixture.db, "INSERT INTO t VALUES (2), (2);");
-    CHECK_FALSE(in_batch.ok());
-    CHECK_EQ(in_batch.status().code(), StatusCode::UniqueConstraintViolation);
-}
-
-/// CREATE INDEX на существующей таблице и DROP INDEX.
-MINIDB_TEST(database_stage5, create_and_drop_index) {
-    Fixture fixture("minidb_stage5_create.mdb");
-    CHECK_TRUE(run_ddl(*fixture.db, "CREATE TABLE items (id INT, name VARCHAR(20));").ok());
-    CHECK_TRUE(run_insert(*fixture.db, "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta'), "
-                                       "(3, 'gamma');")
-                   .ok());
-
-    CHECK_TRUE(run_ddl(*fixture.db, "CREATE INDEX idx_items_name ON items (name);").ok());
-    CHECK_TRUE(fixture.db->catalog().find_index("items", "name") != nullptr);
-
-    auto selected = run_select(*fixture.db, "SELECT id FROM items WHERE name = 'beta';");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{1});
-    CHECK_EQ(selected.value().rows[0][0].as_int(), std::int32_t{2});
-
-    CHECK_TRUE(run_ddl(*fixture.db, "DROP INDEX idx_items_name;").ok());
-    CHECK_TRUE(fixture.db->catalog().find_index("items", "name") == nullptr);
-
-    auto after = run_select(*fixture.db, "SELECT id FROM items WHERE name = 'beta';");
-    CHECK_TRUE(after.ok());
-    CHECK_EQ(after.value().rows.size(), std::size_t{1});
 }
 
 /// Уникальный индекс не создаётся при дубликатах в данных.

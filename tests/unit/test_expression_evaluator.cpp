@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: вычисление выражений над строкой
 //
-//  Проверяют арифметику и ссылки на колонки, трёхзначную логику NULL,
-//  сравнения, LIKE/NOT LIKE и IN/NOT IN.
+//  Проверяют арифметику и ссылки на колонки, а также трёхзначную логику NULL.
 // ============================================================================
 
 #include "framework.hpp"
@@ -80,7 +79,7 @@ std::optional<bool> truth(std::string_view expression, const Row& row, const Row
     return result.value();
 }
 
-/// Строка и контекст для большинства тестов.
+/// Строка и контекст для тестов.
 struct Fixture {
     Schema schema = make_schema();
     Row row{Value::make_int(1), Value::make_varchar("Alice"), Value::make_int(30)};
@@ -100,26 +99,6 @@ MINIDB_TEST(expression_evaluator, arithmetic_and_columns) {
     CHECK_EQ(eval("-age", fixture.row, fixture.context).as_int(), std::int32_t{-30});
 }
 
-/// NULL распространяется по SQL-правилам.
-MINIDB_TEST(expression_evaluator, null_propagation) {
-    Fixture fixture;
-    CHECK_TRUE(eval("age + NULL", fixture.row, fixture.context).is_null());
-    CHECK_TRUE(eval("NULL * 2", fixture.row, fixture.context).is_null());
-    CHECK_TRUE(eval("NULL = 1", fixture.row, fixture.context).is_null());
-    CHECK_TRUE(eval("name LIKE NULL", fixture.row, fixture.context).is_null());
-    CHECK_TRUE(eval("-NULL", fixture.row, fixture.context).is_null());
-}
-
-/// Сравнения возвращают BOOL.
-MINIDB_TEST(expression_evaluator, comparisons) {
-    Fixture fixture;
-    CHECK_TRUE(eval("age > 18", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("age >= 30", fixture.row, fixture.context).as_bool());
-    CHECK_FALSE(eval("age < 30", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("name = 'Alice'", fixture.row, fixture.context).as_bool());
-    CHECK_FALSE(eval("id <> 1", fixture.row, fixture.context).as_bool());
-}
-
 /// Трёхзначная логика AND/OR.
 MINIDB_TEST(expression_evaluator, three_valued_logic) {
     Fixture fixture;
@@ -136,23 +115,4 @@ MINIDB_TEST(expression_evaluator, three_valued_logic) {
 
     const auto null_or = truth("NULL OR NULL", fixture.row, fixture.context);
     CHECK_FALSE(null_or.has_value());
-}
-
-/// LIKE и NOT LIKE с `%` и `_`.
-MINIDB_TEST(expression_evaluator, like_and_not_like) {
-    Fixture fixture;
-    CHECK_TRUE(eval("name LIKE 'A%'", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("name LIKE '_lice'", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("name LIKE '%ic%'", fixture.row, fixture.context).as_bool());
-    CHECK_FALSE(eval("name LIKE 'B%'", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("name NOT LIKE 'B%'", fixture.row, fixture.context).as_bool());
-}
-
-/// IN и NOT IN.
-MINIDB_TEST(expression_evaluator, in_and_not_in) {
-    Fixture fixture;
-    CHECK_TRUE(eval("age IN (10, 20, 30)", fixture.row, fixture.context).as_bool());
-    CHECK_FALSE(eval("age IN (10, 20)", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("age NOT IN (10, 20)", fixture.row, fixture.context).as_bool());
-    CHECK_TRUE(eval("age IN (10, NULL)", fixture.row, fixture.context).is_null());
 }

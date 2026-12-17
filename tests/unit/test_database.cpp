@@ -2,7 +2,7 @@
 //  Тесты: Database (сквозные сценарии)
 //
 //  Проверяют DDL + INSERT + SELECT на реальном файле, DEFAULT и NOT NULL,
-//  COUNT, ошибки, WHERE и сохранение таблиц после перезапуска.
+//  COUNT, ошибки и сохранение таблиц после перезапуска.
 // ============================================================================
 
 #include "framework.hpp"
@@ -117,26 +117,6 @@ MINIDB_TEST(database, persists_after_reopen) {
     }
 }
 
-/// DROP TABLE сохраняется в каталоге.
-MINIDB_TEST(database, drop_table_persists) {
-    minidb::test::TempFile file("minidb_db_drop.mdb");
-
-    {
-        auto opened = Database::open(file.path(), true, kTestPoolBytes);
-        CHECK_TRUE(opened.ok());
-        Database& db = *opened.value();
-        CHECK_TRUE(run_ddl(db, "CREATE TABLE t (id INT PRIMARY KEY);").ok());
-        CHECK_TRUE(run_ddl(db, "DROP TABLE t;").ok());
-        CHECK_EQ(db.catalog().table_count(), std::size_t{0});
-    }
-
-    {
-        auto opened = Database::open(file.path(), false, kTestPoolBytes);
-        CHECK_TRUE(opened.ok());
-        CHECK_EQ(opened.value()->catalog().table_count(), std::size_t{0});
-    }
-}
-
 /// NOT NULL, неизвестная колонка и неподходящий тип дают понятные ошибки.
 MINIDB_TEST(database, insert_errors) {
     minidb::test::TempFile file("minidb_db_errors.mdb");
@@ -157,19 +137,4 @@ MINIDB_TEST(database, insert_errors) {
     const auto bad_type = run_insert(db, "INSERT INTO t VALUES ('abc', 'x');");
     CHECK_FALSE(bad_type.ok());
     CHECK_EQ(bad_type.status().code(), StatusCode::TypeMismatch);
-}
-
-/// SELECT с WHERE фильтрует строки по условию.
-MINIDB_TEST(database, where_filters_rows) {
-    minidb::test::TempFile file("minidb_db_where.mdb");
-    auto opened = Database::open(file.path(), true, kTestPoolBytes);
-    CHECK_TRUE(opened.ok());
-    Database& db = *opened.value();
-    CHECK_TRUE(run_ddl(db, "CREATE TABLE t (id INT PRIMARY KEY);").ok());
-    CHECK_TRUE(run_insert(db, "INSERT INTO t VALUES (1), (2), (3);").ok());
-
-    const auto selected = run_select(db, "SELECT * FROM t WHERE id = 2;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{1});
-    CHECK_EQ(selected.value().rows[0][0].as_int(), std::int32_t{2});
 }

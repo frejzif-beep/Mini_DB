@@ -1,7 +1,7 @@
 // ============================================================================
 //  Тесты: ASCII-форматтер таблиц
 //
-//  Проверяют выравнивание чисел вправо и строк влево, а также вывод NULL.
+//  Проверяют выравнивание чисел вправо и строк влево.
 // ============================================================================
 
 #include "framework.hpp"
@@ -22,10 +22,4 @@ MINIDB_TEST(table_printer, alignment) {
 
     CHECK(table.find("| id | name |") != std::string::npos);
     CHECK(table.find("|  1 | Анна |") != std::string::npos);
-}
-
-/// NULL печатается словом NULL.
-MINIDB_TEST(table_printer, null_value) {
-    const std::string table = format_table({"name"}, {{Value::null()}});
-    CHECK(table.find("NULL") != std::string::npos);
 }

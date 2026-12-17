@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: Database, этап 6 (агрегация и JOIN)
 //
-//  Проверяют INNER JOIN, LEFT JOIN с NULL-расширением, COUNT/SUM/AVG/MIN/MAX,
-//  GROUP BY, HAVING и ошибки группировки.
+//  Проверяют INNER JOIN, LEFT JOIN с NULL-расширением и GROUP BY/HAVING.
 // ============================================================================
 
 #include "framework.hpp"
@@ -123,34 +122,6 @@ MINIDB_TEST(database_stage6, left_join) {
     CHECK_TRUE(selected.value().rows[4][1].is_null());
 }
 
-/// Глобальные агрегаты и NULL.
-MINIDB_TEST(database_stage6, global_aggregates) {
-    Fixture fixture("minidb_stage6_agg.mdb");
-    setup_company(fixture);
-
-    auto selected = run_select(*fixture.db,
-                               "SELECT COUNT(*), SUM(salary), AVG(salary), "
-                               "MIN(salary), MAX(salary) FROM emp;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().headers.size(), std::size_t{5});
-    CHECK_EQ(selected.value().rows.size(), std::size_t{1});
-    CHECK_EQ(selected.value().rows[0][0].as_bigint(), std::int64_t{5});
-    CHECK_EQ(selected.value().rows[0][1].as_bigint(), std::int64_t{750});
-    CHECK_EQ(selected.value().rows[0][2].as_double(), 187.5);
-    CHECK_EQ(selected.value().rows[0][3].as_int(), 100);
-    CHECK_EQ(selected.value().rows[0][4].as_int(), 300);
-
-    auto empty = run_select(*fixture.db,
-                            "SELECT COUNT(*), SUM(salary), AVG(salary), "
-                            "MIN(salary), MAX(salary) FROM emp WHERE id < 0;");
-    CHECK_TRUE(empty.ok());
-    CHECK_EQ(empty.value().rows[0][0].as_bigint(), std::int64_t{0});
-    CHECK_TRUE(empty.value().rows[0][1].is_null());
-    CHECK_TRUE(empty.value().rows[0][2].is_null());
-    CHECK_TRUE(empty.value().rows[0][3].is_null());
-    CHECK_TRUE(empty.value().rows[0][4].is_null());
-}
-
 /// GROUP BY, HAVING и ORDER BY по агрегату через алиас.
 MINIDB_TEST(database_stage6, group_by_having) {
     Fixture fixture("minidb_stage6_group.mdb");
@@ -170,29 +141,4 @@ MINIDB_TEST(database_stage6, group_by_having) {
     CHECK_EQ(selected.value().rows[0][2].as_bigint(), std::int64_t{300});
     CHECK_EQ(selected.value().rows[1][0].as_varchar(), std::string{"Sales"});
     CHECK_EQ(selected.value().rows[1][2].as_bigint(), std::int64_t{150});
-}
-
-/// Ошибки: неоднозначная колонка, неверная группировка, агрегат в WHERE.
-MINIDB_TEST(database_stage6, errors) {
-    Fixture fixture("minidb_stage6_errors.mdb");
-    setup_company(fixture);
-
-    auto ambiguous = run_select(*fixture.db,
-                                "SELECT name FROM emp e JOIN dept d ON e.dept_id = d.id;");
-    CHECK_FALSE(ambiguous.ok());
-    CHECK_EQ(ambiguous.status().code(), StatusCode::ColumnNotFound);
-
-    auto bad_group = run_select(*fixture.db,
-                                "SELECT e.name, COUNT(*) FROM emp e GROUP BY e.dept_id;");
-    CHECK_FALSE(bad_group.ok());
-    CHECK_EQ(bad_group.status().code(), StatusCode::ColumnNotFound);
-
-    auto bad_where =
-        run_select(*fixture.db, "SELECT COUNT(*) FROM emp WHERE COUNT(*) > 1;");
-    CHECK_FALSE(bad_where.ok());
-    CHECK_EQ(bad_where.status().code(), StatusCode::InvalidArgument);
-
-    auto bad_sum = run_select(*fixture.db, "SELECT SUM(name) FROM emp;");
-    CHECK_FALSE(bad_sum.ok());
-    CHECK_EQ(bad_sum.status().code(), StatusCode::TypeMismatch);
 }

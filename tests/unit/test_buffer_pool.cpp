@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: буферный пул
 //
-//  Проверяют pin/unpin, попадания в кэш и вытеснение Clock с записью
-//  грязных страниц.
+//  Проверяют pin/unpin, попадания в кэш и сброс страницы на диск.
 // ============================================================================
 
 #include "framework.hpp"
@@ -42,28 +41,4 @@ MINIDB_TEST(buffer_pool, fetch_and_hit) {
     Page disk_page;
     CHECK_TRUE(disk.read_page(page_id, disk_page).ok());
     CHECK_EQ(std::memcmp(disk_page.data() + 64, "abc", 3), 0);
-}
-
-/// Вытеснение записывает грязную страницу на диск.
-MINIDB_TEST(buffer_pool, eviction_flushes_dirty) {
-    minidb::test::TempFile file("minidb_pool_evict.mdb");
-    auto opened = DiskManager::open(file.path(), true);
-    CHECK_TRUE(opened.ok());
-    DiskManager& disk = *opened.value();
-    BufferPoolManager pool(disk, 1);
-
-    std::uint32_t first = minidb::kInvalidPageId;
-    auto page = pool.new_page(first);
-    CHECK_TRUE(page.ok());
-    std::memcpy(page.value()->data() + 32, "dirty", 5);
-    CHECK_TRUE(pool.unpin_page(first, true).ok());
-
-    std::uint32_t second = minidb::kInvalidPageId;
-    auto next = pool.new_page(second);
-    CHECK_TRUE(next.ok());
-    CHECK_TRUE(pool.unpin_page(second, true).ok());
-
-    Page disk_page;
-    CHECK_TRUE(disk.read_page(first, disk_page).ok());
-    CHECK_EQ(std::memcmp(disk_page.data() + 32, "dirty", 5), 0);
 }

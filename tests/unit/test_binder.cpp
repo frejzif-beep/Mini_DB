@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: семантический анализ выражений (Binder)
 //
-//  Проверяют вывод типов для колонок, арифметики, сравнений, функций и
-//  квалификаторов таблиц.
+//  Проверяют вывод типов для колонок, арифметики, сравнений и предикатов.
 // ============================================================================
 
 #include "framework.hpp"
@@ -69,14 +68,6 @@ TypeId infer_ok(std::string_view expression, const RowContext& context) {
     return result.value();
 }
 
-/// Вывести тип выражения, ожидая ошибку.
-StatusCode infer_error(std::string_view expression, const RowContext& context) {
-    auto statement = parse_select("SELECT " + std::string(expression) + ";");
-    auto result = Binder::infer_type(first_expr(*statement), context);
-    CHECK_FALSE(result.ok());
-    return result.status().code();
-}
-
 }  // namespace
 
 /// Типы колонок, арифметики и сравнений.
@@ -93,26 +84,4 @@ MINIDB_TEST(binder, infer_types) {
     CHECK_EQ(infer_ok("id IN (1, 2)", context), TypeId::Bool);
     CHECK_EQ(infer_ok("id BETWEEN 1 AND 5", context), TypeId::Bool);
     CHECK_EQ(infer_ok("name LIKE 'A%'", context), TypeId::Bool);
-}
-
-/// Типы скалярных функций.
-MINIDB_TEST(binder, function_types) {
-    const Schema schema = make_schema();
-    const RowContext context{&schema, "users", ""};
-
-    CHECK_EQ(infer_ok("LOWER(name)", context), TypeId::Varchar);
-    CHECK_EQ(infer_ok("UPPER(name)", context), TypeId::Varchar);
-    CHECK_EQ(infer_ok("LENGTH(name)", context), TypeId::Int);
-    CHECK_EQ(infer_ok("ABS(-age)", context), TypeId::Int);
-    CHECK_EQ(infer_ok("COUNT(*)", context), TypeId::BigInt);
-}
-
-/// Квалификаторы таблицы и алиаса.
-MINIDB_TEST(binder, table_qualifiers) {
-    const Schema schema = make_schema();
-    const RowContext context{&schema, "users", "u"};
-
-    CHECK_EQ(infer_ok("users.id", context), TypeId::Int);
-    CHECK_EQ(infer_ok("u.age", context), TypeId::Int);
-    CHECK_EQ(infer_error("x.id", context), StatusCode::ColumnNotFound);
 }

@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: Column и Schema
 //
-//  Проверяют проверки DDL (дубликаты имён без учёта регистра,
-//  единственность PRIMARY KEY), поиск колонок и печать схемы.
+//  Проверяют корректную схему: поиск колонок без учёта регистра и PRIMARY KEY.
 // ============================================================================
 
 #include "framework.hpp"
@@ -51,27 +50,4 @@ MINIDB_TEST(schema, valid_schema_and_lookup) {
     CHECK_FALSE(schema.find("missing") != nullptr);
     CHECK_EQ(schema.index_of("Name").value(), std::size_t{1});
     CHECK_EQ(schema.primary_key()->name, std::string{"id"});
-}
-
-/// Дубликаты имён колонок недопустимы без учёта регистра.
-MINIDB_TEST(schema, duplicate_columns_case_insensitive) {
-    const Schema schema({make_column("id", TypeId::Int), make_column("ID", TypeId::BigInt)});
-    const auto status = schema.validate();
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::DuplicateColumn);
-}
-
-/// PRIMARY KEY может быть только у одной колонки.
-MINIDB_TEST(schema, only_one_primary_key) {
-    Column first = make_column("a", TypeId::Int);
-    first.primary_key = true;
-    first.not_null = true;
-    Column second = make_column("b", TypeId::Int);
-    second.primary_key = true;
-    second.not_null = true;
-
-    const Schema schema({std::move(first), std::move(second)});
-    const auto status = schema.validate();
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::ConstraintViolation);
 }

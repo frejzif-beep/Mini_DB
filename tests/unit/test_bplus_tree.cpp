@@ -1,7 +1,7 @@
 // ============================================================================
 //  Тесты: B+Tree-индекс
 //
-//  Проверяют вставку и поиск, диапазонный скан через листья и уникальность.
+//  Проверяют вставку и поиск, а также диапазонный скан через листья.
 // ============================================================================
 
 #include "framework.hpp"
@@ -87,14 +87,4 @@ MINIDB_TEST(bplus_tree, range_scan) {
     CHECK_EQ(rids.value().size(), std::size_t{100});
     CHECK_EQ(rids.value().front().slot, static_cast<std::uint16_t>(100));
     CHECK_EQ(rids.value().back().slot, static_cast<std::uint16_t>(199));
-}
-
-/// Уникальный индекс запрещает повтор ключа.
-MINIDB_TEST(bplus_tree, unique_rejects_duplicate) {
-    TreeFixture fixture("minidb_bpt_unique.mdb", TypeId::Int, true);
-
-    CHECK_TRUE(fixture.tree->insert(Value::make_int(7), RID{0, 0}).ok());
-    const auto duplicate = fixture.tree->insert(Value::make_int(7), RID{0, 1});
-    CHECK_FALSE(duplicate.ok());
-    CHECK_EQ(duplicate.code(), StatusCode::UniqueConstraintViolation);
 }

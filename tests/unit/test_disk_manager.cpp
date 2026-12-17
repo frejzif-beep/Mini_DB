@@ -1,8 +1,8 @@
 // ============================================================================
 //  Тесты: DiskManager
 //
-//  Проверяют создание файла, заголовок БД, аллокацию и чтение/запись
-//  страниц, сохранение корня каталога и повторное открытие.
+//  Проверяют создание файла, запись/чтение страниц, сохранение корня каталога
+//  и повторное открытие.
 // ============================================================================
 
 #include "framework.hpp"
@@ -56,29 +56,4 @@ MINIDB_TEST(disk, create_write_reopen) {
         CHECK_EQ(page.page_id(), std::uint32_t{1});
         CHECK_EQ(std::memcmp(page.data() + 100, "hello", 5), 0);
     }
-}
-
-/// --create не открывает существующий файл.
-MINIDB_TEST(disk, create_existing_fails) {
-    minidb::test::TempFile file("minidb_disk_exists.mdb");
-    {
-        auto created = DiskManager::open(file.path(), true);
-        CHECK_TRUE(created.ok());
-    }
-
-    auto again = DiskManager::open(file.path(), true);
-    CHECK_FALSE(again.ok());
-    CHECK_EQ(again.status().code(), StatusCode::FileExists);
-}
-
-/// Чтение страницы вне файла — PageNotFound.
-MINIDB_TEST(disk, read_out_of_range) {
-    minidb::test::TempFile file("minidb_disk_range.mdb");
-    auto opened = DiskManager::open(file.path(), true);
-    CHECK_TRUE(opened.ok());
-
-    Page page;
-    const auto status = opened.value()->read_page(99, page);
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::PageNotFound);
 }

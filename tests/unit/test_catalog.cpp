@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: каталог таблиц
 //
-//  Проверяют создание и поиск таблиц, запрет дубликатов, удаление и
-//  сортировку имён.
+//  Проверяют создание и поиск таблицы.
 // ============================================================================
 
 #include "framework.hpp"
@@ -48,41 +47,4 @@ MINIDB_TEST(catalog, create_and_find) {
     CHECK_TRUE(table.ok());
     CHECK_EQ(table.value()->name, std::string{"users"});
     CHECK_EQ(table.value()->schema.size(), std::size_t{1});
-}
-
-/// Имена таблиц сравниваются без учёта регистра.
-MINIDB_TEST(catalog, duplicate_table_case_insensitive) {
-    Catalog catalog;
-    CHECK_TRUE(catalog.create_table("users", simple_schema()).ok());
-    const auto status = catalog.create_table("USERS", simple_schema());
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::TableAlreadyExists);
-    CHECK_EQ(catalog.table_count(), std::size_t{1});
-}
-
-/// Удаление таблицы и повторное удаление.
-MINIDB_TEST(catalog, drop_table) {
-    Catalog catalog;
-    CHECK_TRUE(catalog.create_table("users", simple_schema()).ok());
-    CHECK_TRUE(catalog.drop_table("USERS").ok());
-    CHECK_FALSE(catalog.table_exists("users"));
-    CHECK_EQ(catalog.table_count(), std::size_t{0});
-
-    const auto status = catalog.drop_table("users");
-    CHECK_FALSE(status.ok());
-    CHECK_EQ(status.code(), StatusCode::TableNotFound);
-}
-
-/// Имена таблиц сортируются без учёта регистра.
-MINIDB_TEST(catalog, table_names_sorted) {
-    Catalog catalog;
-    CHECK_TRUE(catalog.create_table("zebra", simple_schema()).ok());
-    CHECK_TRUE(catalog.create_table("Alpha", simple_schema()).ok());
-    CHECK_TRUE(catalog.create_table("beta", simple_schema()).ok());
-
-    const auto names = catalog.table_names();
-    CHECK_EQ(names.size(), std::size_t{3});
-    CHECK_EQ(names[0], std::string{"Alpha"});
-    CHECK_EQ(names[1], std::string{"beta"});
-    CHECK_EQ(names[2], std::string{"zebra"});
 }

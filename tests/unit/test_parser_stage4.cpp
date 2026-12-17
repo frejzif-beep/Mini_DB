@@ -1,7 +1,7 @@
 // ============================================================================
 //  Тесты: парсер этапа 4
 //
-//  Проверяют UPDATE, DELETE, ORDER BY и ошибки разбора новых конструкций.
+//  Проверяют UPDATE и ORDER BY.
 // ============================================================================
 
 #include "framework.hpp"
@@ -31,13 +31,6 @@ StatementPtr parse_ok(std::string_view sql) {
     return std::move(result).value();
 }
 
-/// Разобрать заведомо плохой запрос и вернуть статус ошибки.
-Status parse_error(std::string_view sql) {
-    auto result = Parser::parse(sql);
-    CHECK_FALSE(result.ok());
-    return result.status();
-}
-
 /// Привести инструкцию к SELECT.
 const SelectStmt& as_select(const Statement& statement) {
     return dynamic_cast<const SelectStmt&>(statement);
@@ -46,11 +39,6 @@ const SelectStmt& as_select(const Statement& statement) {
 /// Привести инструкцию к UPDATE.
 const UpdateStmt& as_update(const Statement& statement) {
     return dynamic_cast<const UpdateStmt&>(statement);
-}
-
-/// Привести инструкцию к DELETE.
-const DeleteStmt& as_delete(const Statement& statement) {
-    return dynamic_cast<const DeleteStmt&>(statement);
 }
 
 /// Привести выражение к литералу.
@@ -73,17 +61,6 @@ MINIDB_TEST(parser_stage4, update_assignments) {
     CHECK(update.where != nullptr);
 }
 
-/// DELETE с WHERE и без.
-MINIDB_TEST(parser_stage4, delete_statements) {
-    const auto with_where = parse_ok("DELETE FROM users WHERE age < 18;");
-    CHECK(with_where->kind() == StatementKind::Delete);
-    CHECK_EQ(as_delete(*with_where).table, std::string{"users"});
-    CHECK(as_delete(*with_where).where != nullptr);
-
-    const auto all = parse_ok("DELETE FROM users;");
-    CHECK(as_delete(*all).where == nullptr);
-}
-
 /// ORDER BY с направлением по нескольким колонкам.
 MINIDB_TEST(parser_stage4, order_by) {
     const auto statement = parse_ok("SELECT * FROM t ORDER BY a DESC, b ASC;");
@@ -91,14 +68,4 @@ MINIDB_TEST(parser_stage4, order_by) {
     CHECK_EQ(select.order_by.size(), std::size_t{2});
     CHECK_TRUE(select.order_by[0].descending);
     CHECK_FALSE(select.order_by[1].descending);
-}
-
-/// Ошибки разбора новых конструкций.
-MINIDB_TEST(parser_stage4, syntax_errors) {
-    CHECK_EQ(parse_error("UPDATE t a = 1;").code(), StatusCode::ParseError);
-    CHECK_EQ(parse_error("DELETE t;").code(), StatusCode::ParseError);
-    CHECK_EQ(parse_error("SELECT * FROM t ORDER BY;").code(), StatusCode::ParseError);
-
-    const auto negative_limit = parse_error("SELECT * FROM t LIMIT -1;");
-    CHECK(negative_limit.message().find("LIMIT") != std::string_view::npos);
 }

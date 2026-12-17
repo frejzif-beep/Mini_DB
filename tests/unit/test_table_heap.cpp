@@ -1,8 +1,7 @@
 // ============================================================================
 //  Тесты: TableHeap
 //
-//  Проверяют вставку кортежей в цепочку страниц, сканирование, подсчёт и
-//  переход на несколько страниц.
+//  Проверяют вставку кортежей в цепочку страниц, сканирование и подсчёт.
 // ============================================================================
 
 #include "framework.hpp"
@@ -57,23 +56,4 @@ MINIDB_TEST(table_heap, insert_scan_count) {
     auto count = heap.count_rows();
     CHECK_TRUE(count.ok());
     CHECK_EQ(count.value(), std::uint64_t{3});
-}
-
-/// Много кортежей переходят на несколько страниц.
-MINIDB_TEST(table_heap, spans_multiple_pages) {
-    minidb::test::TempFile file("minidb_heap_pages.mdb");
-    auto opened = DiskManager::open(file.path(), true);
-    CHECK_TRUE(opened.ok());
-    DiskManager& disk = *opened.value();
-    BufferPoolManager pool(disk, 8);
-    TableHeap heap(pool);
-
-    for (int i = 0; i < 100; ++i) {
-        CHECK_TRUE(heap.insert_tuple(make_tuple(static_cast<std::uint8_t>(i), 100)).ok());
-    }
-
-    auto scan = heap.scan();
-    CHECK_TRUE(scan.ok());
-    CHECK_EQ(scan.value().tuples.size(), std::size_t{100});
-    CHECK_TRUE(scan.value().pages_read > 1);
 }

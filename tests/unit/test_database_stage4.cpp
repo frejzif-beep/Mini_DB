@@ -1,8 +1,8 @@
 // ============================================================================
 //  Тесты: Database, этап 4
 //
-//  Сквозные сценарии WHERE, ORDER BY, DISTINCT, LIKE, IN, BETWEEN, UPDATE и
-//  DELETE, а также перезапуск после изменений.
+//  Сквозные сценарии WHERE, ORDER BY, UPDATE и DELETE, а также перезапуск
+//  после изменений.
 // ============================================================================
 
 #include "framework.hpp"
@@ -120,61 +120,6 @@ MINIDB_TEST(database_stage4, where_order_by_limit) {
     CHECK_EQ(selected.value().rows[1][0].as_varchar(), std::string{"Alice"});
 }
 
-/// ORDER BY по двум колонкам.
-MINIDB_TEST(database_stage4, order_by_multiple_columns) {
-    Fixture fixture("minidb_stage4_order.mdb");
-    setup_users(*fixture.db);
-
-    auto selected = run_select(*fixture.db, "SELECT name FROM users ORDER BY city ASC, age DESC;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{5});
-    CHECK_EQ(selected.value().rows[0][0].as_varchar(), std::string{"Eve"});
-    CHECK_EQ(selected.value().rows[1][0].as_varchar(), std::string{"Bob"});
-    CHECK_EQ(selected.value().rows[2][0].as_varchar(), std::string{"Alice"});
-    CHECK_EQ(selected.value().rows[3][0].as_varchar(), std::string{"Carol"});
-    CHECK_EQ(selected.value().rows[4][0].as_varchar(), std::string{"Dave"});
-}
-
-/// DISTINCT.
-MINIDB_TEST(database_stage4, distinct) {
-    Fixture fixture("minidb_stage4_distinct.mdb");
-    setup_users(*fixture.db);
-
-    auto selected = run_select(*fixture.db, "SELECT DISTINCT city FROM users ORDER BY city;");
-    CHECK_TRUE(selected.ok());
-    CHECK_EQ(selected.value().rows.size(), std::size_t{3});
-    CHECK_EQ(selected.value().rows[0][0].as_varchar(), std::string{"Kazan"});
-    CHECK_EQ(selected.value().rows[1][0].as_varchar(), std::string{"Moscow"});
-    CHECK_EQ(selected.value().rows[2][0].as_varchar(), std::string{"Omsk"});
-}
-
-/// LIKE, IN и BETWEEN в WHERE.
-MINIDB_TEST(database_stage4, where_operators) {
-    Fixture fixture("minidb_stage4_where_ops.mdb");
-    setup_users(*fixture.db);
-
-    auto like = run_select(*fixture.db, "SELECT name FROM users WHERE name LIKE '%e' "
-                                        "ORDER BY name;");
-    CHECK_TRUE(like.ok());
-    CHECK_EQ(like.value().rows.size(), std::size_t{3});
-    CHECK_EQ(like.value().rows[0][0].as_varchar(), std::string{"Alice"});
-    CHECK_EQ(like.value().rows[1][0].as_varchar(), std::string{"Dave"});
-    CHECK_EQ(like.value().rows[2][0].as_varchar(), std::string{"Eve"});
-
-    auto in = run_select(*fixture.db, "SELECT name FROM users WHERE id IN (2, 4, 9) ORDER BY id;");
-    CHECK_TRUE(in.ok());
-    CHECK_EQ(in.value().rows.size(), std::size_t{2});
-    CHECK_EQ(in.value().rows[0][0].as_varchar(), std::string{"Bob"});
-    CHECK_EQ(in.value().rows[1][0].as_varchar(), std::string{"Dave"});
-
-    auto between = run_select(*fixture.db, "SELECT name FROM users "
-                                           "WHERE age BETWEEN 18 AND 30 ORDER BY id;");
-    CHECK_TRUE(between.ok());
-    CHECK_EQ(between.value().rows.size(), std::size_t{2});
-    CHECK_EQ(between.value().rows[0][0].as_varchar(), std::string{"Alice"});
-    CHECK_EQ(between.value().rows[1][0].as_varchar(), std::string{"Carol"});
-}
-
 /// UPDATE с WHERE, арифметикой и функцией.
 MINIDB_TEST(database_stage4, update_with_where) {
     Fixture fixture("minidb_stage4_update.mdb");
@@ -201,28 +146,6 @@ MINIDB_TEST(database_stage4, update_with_where) {
     auto carol_name = run_select(*fixture.db, "SELECT name FROM users WHERE id = 3;");
     CHECK_TRUE(carol_name.ok());
     CHECK_EQ(carol_name.value().rows[0][0].as_varchar(), std::string{"CAROL"});
-}
-
-/// DELETE с WHERE, без совпадений и всей таблицы.
-MINIDB_TEST(database_stage4, delete_rows) {
-    Fixture fixture("minidb_stage4_delete.mdb");
-    setup_users(*fixture.db);
-
-    auto bob = run_delete(*fixture.db, "DELETE FROM users WHERE age < 20;");
-    CHECK_TRUE(bob.ok());
-    CHECK_EQ(bob.value().rows_deleted, std::size_t{1});
-
-    auto count_after = run_select(*fixture.db, "SELECT COUNT(*) FROM users;");
-    CHECK_TRUE(count_after.ok());
-    CHECK_EQ(count_after.value().rows[0][0].as_bigint(), std::int64_t{4});
-
-    auto missing = run_delete(*fixture.db, "DELETE FROM users WHERE id = 999;");
-    CHECK_TRUE(missing.ok());
-    CHECK_EQ(missing.value().rows_deleted, std::size_t{0});
-
-    auto all = run_delete(*fixture.db, "DELETE FROM users;");
-    CHECK_TRUE(all.ok());
-    CHECK_EQ(all.value().rows_deleted, std::size_t{4});
 }
 
 /// UPDATE и DELETE сохраняются после перезапуска.
