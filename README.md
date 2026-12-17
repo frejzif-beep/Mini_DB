@@ -1,9 +1,7 @@
 # MiniDB
 
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
-B+Tree-индексы, транзакции с WAL и восстановлением после сбоя, консольный REPL.
-
-**Этап 6 завершён. Следующий этап — 7 (транзакции, WAL и восстановление).**
+B+Tree-индексы, агрегаты и JOIN, консольный REPL.
 
 ## Что уже работает
 
@@ -36,13 +34,12 @@ B+Tree-индексы, транзакции с WAL и восстановлени
 - Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
   `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.indexes`,
   `.stats`, `.quit`; режимы `-c` и `-f`.
-- Тестовый микро-фреймворк и 98 unit-тестов на `Status`, `Result`, `Value`,
+- Тестовый микро-фреймворк и 40 unit-тестов на `Status`, `Result`, `Value`,
   `TypeId`, лексер, парсер, схему, каталог, DDL, страницы,
   DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
   вычислитель выражений, B+Tree, агрегаты, JOIN и Database.
 
 DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле.
-Транзакции и WAL — этап 7.
 
 ## Требования
 
@@ -72,7 +69,6 @@ cmake --build build-mingw -j
 | Опция | По умолчанию | Назначение |
 |-------|--------------|------------|
 | `MINIDB_BUILD_TESTS` | ON | собирать тесты |
-| `MINIDB_BUILD_BENCH` | OFF | собирать бенчмарки |
 | `MINIDB_WERROR` | OFF | предупреждения как ошибки |
 | `MINIDB_ENABLE_SANITIZERS` | OFF | ASan/UBSan (GCC/Clang) |
 
@@ -297,6 +293,31 @@ OK  SELECT  ·  1 строка  ·  без FROM  ·  0.000 c
                ^
 ```
 
+## Веб-интерфейс
+
+Для удобного тестирования и демонстрации у MiniDB есть встроенный
+веб-сервер: он отдаёт страницу из папки `web/` и JSON-API поверх того же
+движка, что и консоль.
+
+```bat
+scripts\serve.bat
+```
+
+Затем откройте `http://127.0.0.1:8080`. Порт и файл БД можно задать:
+
+```bat
+scripts\serve.bat 9000 data\shop.mdb
+```
+
+Прямой запуск (без скрипта):
+
+```bat
+build-mingw\minidb.exe --serve --port 8080 --create data\web.mdb
+```
+
+Остановка — `Ctrl+C` в том же окне. Сервер слушает только `127.0.0.1`
+и обрабатывает запросы по одному.
+
 ## Тесты
 
 ```bat
@@ -333,18 +354,18 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 ## Структура проекта
 
 ```
-include/minidb/   заголовки (common, sql, exec, catalog, storage, index)
+include/minidb/   заголовки (common, sql, exec, catalog, storage, index, server, cli)
 src/              реализация тех же подсистем + cli/ и main.cpp
 tests/            framework.hpp, unit/, sql/
-bench/            бенчмарки
-docs/             архитектура, грамматика SQL, формат хранения
-scripts/          build.bat, test.bat
+web/              статика встроенного веб-интерфейса
+docs/             грамматика SQL, формат хранения, защита, демо
+scripts/          build.bat, test.bat, serve.bat
 data/             файлы БД (не попадают в git)
 ```
 
 ## Документация
 
-- [`PLAN.md`](PLAN.md) — полный план работ, требования, архитектура, этапы 0–10.
+- [`PLAN.md`](PLAN.md) — полный план работ, требования, архитектура, этапы 0–6.
 - [`CHANGELOG.md`](CHANGELOG.md) — итоги по этапам простыми словами: что сделано и как проверить.
 - [`docs/storage-format.md`](docs/storage-format.md) — формат страниц, кортежей, каталога, free list и файла БД.
 - [`docs/sql-grammar.md`](docs/sql-grammar.md) — грамматика поддерживаемого SQL (DDL, DML, выражения).
