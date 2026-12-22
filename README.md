@@ -129,7 +129,6 @@ JSON-API:
 scripts\test.bat
 ```
 
-или:
 
 ```bat
 ctest --test-dir build-mingw --output-on-failure
