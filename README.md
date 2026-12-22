@@ -33,10 +33,9 @@ B+Tree-индексы, агрегаты и JOIN, встроенный веб-и�
 - **Веб-интерфейс:** встроенный сервер отдаёт страницу с редактором SQL из папки
   `web/` и JSON-API поверх того же движка; таблицы, схема, индексы и статистика
   видны прямо в браузере.
-- Тестовый микро-фреймворк и 40 unit-тестов на `Status`, `Result`, `Value`,
-  `TypeId`, лексер, парсер, схему, каталог, DDL, страницы,
-  DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
-  вычислитель выражений, B+Tree, агрегаты, JOIN и Database.
+- Тестовый микро-фреймворк и 19 unit-тестов: значения, лексер и парсер,
+  каталог, страницы и файл БД, буферный пул, B+Tree, исполнитель,
+  JOIN и агрегаты, а также сквозной стресс-тест на 100 000 строк.
 
 DDL, `INSERT`/`SELECT`, `UPDATE` и `DELETE` выполняются на реальном файле.
 
@@ -138,10 +137,10 @@ ctest --test-dir build-mingw --output-on-failure
 
 ```bat
 build-mingw\minidb_tests.exe --filter=value
-build-mingw\minidb_tests.exe --filter=storage
-build-mingw\minidb_tests.exe --filter=database
+build-mingw\minidb_tests.exe --filter=parser
 build-mingw\minidb_tests.exe --filter=bplus_tree
-build-mingw\minidb_tests.exe --filter=expression_evaluator
+build-mingw\minidb_tests.exe --filter=database
+build-mingw\minidb_tests.exe --filter=storage_stress
 build-mingw\minidb_tests.exe --list
 ```
 
