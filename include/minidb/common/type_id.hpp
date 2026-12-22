@@ -14,7 +14,6 @@
 namespace minidb {
 
 /// Типы значений, поддерживаемые MiniDB.
-///
 /// `Invalid` — отсутствие типа (NULL или ещё не выведенный тип).
 /// Порядок значений не является частью формата файла БД.
 enum class TypeId : std::uint8_t {
@@ -77,4 +76,4 @@ inline std::ostream& operator<<(std::ostream& os, TypeId type) {
     return 0;
 }
 
-}  // namespace minidb
+}

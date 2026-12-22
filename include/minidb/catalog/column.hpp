@@ -38,4 +38,4 @@ struct Column {
     }
 };
 
-}  // namespace minidb
+}

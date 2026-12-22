@@ -23,4 +23,4 @@ inline constexpr std::size_t kSlotSize = 6;
 /// Значение «страницы нет» (нет следующей, нет первой и т. п.).
 inline constexpr std::uint32_t kInvalidPageId = 0xFFFFFFFFu;
 
-}  // namespace minidb
+}

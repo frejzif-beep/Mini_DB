@@ -249,13 +249,11 @@ Status Catalog::drop_index(std::string_view table, std::string_view index_name) 
                              std::format("таблица \"{}\" не найдена", table));
     }
     std::vector<IndexInfo>& indexes = tables_[*table_index].indexes;
-    const auto found = std::find_if(indexes.begin(), indexes.end(),
-                                    [&](const IndexInfo& index) {
-                                        return iequals(index.name, index_name);
-                                    });
+    const auto found = std::find_if(indexes.begin(), indexes.end(), [&](const IndexInfo& index) {
+        return iequals(index.name, index_name);
+    });
     if (found == indexes.end()) {
-        return Status::error(StatusCode::IndexNotFound,
-                             std::format("индекс \"{}\" не найден", index_name));
+        return Status::error(StatusCode::IndexNotFound, std::format("индекс \"{}\" не найден", index_name));
     }
     indexes.erase(found);
     return Status::success();
@@ -266,8 +264,7 @@ Status Catalog::set_index_root(std::string_view table, std::string_view index_na
                                std::uint32_t root_page_id) {
     const auto table_index = find_index(table);
     if (!table_index.has_value()) {
-        return Status::error(StatusCode::TableNotFound,
-                             std::format("таблица \"{}\" не найдена", table));
+        return Status::error(StatusCode::TableNotFound, std::format("таблица \"{}\" не найдена", table));
     }
     for (IndexInfo& index : tables_[*table_index].indexes) {
         if (iequals(index.name, index_name)) {
@@ -275,8 +272,7 @@ Status Catalog::set_index_root(std::string_view table, std::string_view index_na
             return Status::success();
         }
     }
-    return Status::error(StatusCode::IndexNotFound,
-                         std::format("индекс \"{}\" не найден", index_name));
+    return Status::error(StatusCode::IndexNotFound, std::format("индекс \"{}\" не найден", index_name));
 }
 
 /// Найти индекс по колонке таблицы.
@@ -304,8 +300,7 @@ Result<std::pair<std::string, const IndexInfo*>> Catalog::find_index_by_name(
             }
         }
     }
-    return Status::error(StatusCode::IndexNotFound,
-                         std::format("индекс \"{}\" не найден", index_name));
+    return Status::error(StatusCode::IndexNotFound, std::format("индекс \"{}\" не найден", index_name));
 }
 
 /// Есть ли индекс с таким именем.
@@ -477,4 +472,4 @@ Status Catalog::deserialize(std::span<const std::uint8_t> data) {
     return Status::success();
 }
 
-}  // namespace minidb
+}

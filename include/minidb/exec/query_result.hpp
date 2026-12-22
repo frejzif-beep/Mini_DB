@@ -52,4 +52,4 @@ struct DatabaseStats {
     std::string last_plan;
 };
 
-}  // namespace minidb::exec
+}

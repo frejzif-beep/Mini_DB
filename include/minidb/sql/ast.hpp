@@ -364,4 +364,4 @@ struct DeleteStmt final : Statement {
     ExprPtr where;
 };
 
-}  // namespace minidb::sql
+}

@@ -61,4 +61,4 @@ private:
     int column_ = 1;
 };
 
-}  // namespace minidb::sql
+}

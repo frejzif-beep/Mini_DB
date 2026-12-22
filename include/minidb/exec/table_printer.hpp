@@ -26,4 +26,4 @@ namespace minidb::format {
                                        const std::vector<std::vector<Value>>& rows,
                                        std::size_t max_width = 40);
 
-}  // namespace minidb::format
+}

@@ -131,5 +131,5 @@ inline std::ostream& operator<<(std::ostream& os, TokenType type) {
 [[nodiscard]] std::string format_sql_error(std::string_view source,
                                            Position position,
                                            std::string_view message);
-
-}  // namespace minidb::sql
+                                           
+}

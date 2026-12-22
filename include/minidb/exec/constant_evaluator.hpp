@@ -15,4 +15,4 @@ namespace minidb::exec {
 /// Вычислить константное выражение.
 [[nodiscard]] Result<Value> evaluate_constant(const sql::Expr& expression);
 
-}  // namespace minidb::exec
+}

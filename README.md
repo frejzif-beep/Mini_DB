@@ -1,11 +1,11 @@
 # MiniDB
 
 Мини-СУБД на C++20: собственный формат хранения на диске, подмножество SQL,
-B+Tree-индексы, агрегаты и JOIN, консольный REPL.
+B+Tree-индексы, агрегаты и JOIN, встроенный веб-интерфейс.
 
 ## Что уже работает
 
-- Сборка проекта через CMake, библиотека ядра `minidb_core` и клиент `minidb.exe`.
+- Сборка проекта через CMake, библиотека ядра `minidb_core` и сервер `minidb.exe`.
 - Модуль `common`: коды ошибок `Status`, `Result<T>`, типы `TypeId`, значения `Value`,
   преобразования типов и byte I/O.
 - SQL-фронтенд: лексер, парсер рекурсивным спуском, AST для `CREATE TABLE`, `DROP TABLE`,
@@ -22,18 +22,17 @@ B+Tree-индексы, агрегаты и JOIN, консольный REPL.
   `IS NULL`, `LIKE`/`NOT LIKE`, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`),
   `ORDER BY` по нескольким колонкам, `LIMIT/OFFSET`, `DISTINCT`, `UPDATE` и
   `DELETE`, функции `LOWER`, `UPPER`, `LENGTH`, `ABS`.
-- **`Binder`:** проверка колонок и типов до выполнения; `.stats` с временем,
-  страницами и попаданиями в кэш.
+- **`Binder`:** проверка колонок и типов до выполнения запроса.
 - **B+Tree-индексы:** дисковые узлы в страницах, точечный и диапазонный поиск,
   `CREATE [UNIQUE] INDEX` / `DROP INDEX`, авто-индексы для `PRIMARY KEY` и
   `UNIQUE`, проверка уникальности, обслуживание индексов при
-  `INSERT`/`UPDATE`/`DELETE`, выбор `IndexScan` в планировщике и `.indexes`.
+  `INSERT`/`UPDATE`/`DELETE` и выбор `IndexScan` в планировщике.
 - **Агрегация и JOIN:** `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, `HAVING`,
   `INNER JOIN` (hash для равенства, nested loop иначе), `LEFT JOIN`, алиасы
   таблиц и `t.col`, `ORDER BY` по агрегату.
-- Интерактивный REPL: `minidb>` / `minidb->`, многострочный ввод, история,
-  `.help`, `.history`, `.read`, `.tables` (с числом строк), `.schema`, `.indexes`,
-  `.stats`, `.quit`; режимы `-c` и `-f`.
+- **Веб-интерфейс:** встроенный сервер отдаёт страницу с редактором SQL из папки
+  `web/` и JSON-API поверх того же движка; таблицы, схема, индексы и статистика
+  видны прямо в браузере.
 - Тестовый микро-фреймворк и 40 unit-тестов на `Status`, `Result`, `Value`,
   `TypeId`, лексер, парсер, схему, каталог, DDL, страницы,
   DiskManager, буферный пул, TableHeap, кодек кортежей, форматтер, `Binder`,
@@ -74,249 +73,55 @@ cmake --build build-mingw -j
 
 ## Запуск
 
-```bat
-build-mingw\minidb.exe --version
-build-mingw\minidb.exe --help
-```
-
-Пример вывода версии:
-
-```
-MiniDB 0.1.0 (Debug, GCC 15.2.0, C++20)
-```
-
-### Интерактивная консоль
-
-```bat
-build-mingw\minidb.exe data\demo.mdb
-```
-
-```
-minidb> CREATE TABLE users (
-minidb->     id INT PRIMARY KEY,
-minidb->     name VARCHAR(50) NOT NULL,
-minidb->     age INT DEFAULT 18
-minidb-> );
-OK  CREATE TABLE users  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
-
-minidb> INSERT INTO users (id, name) VALUES (1, 'Анна'), (2, 'Борис');
-OK  INSERT users  ·  строк вставлено 2  ·  0.001 c
-
-minidb> SELECT * FROM users;
-+----+-------+-----+
-| id | name  | age |
-+----+-------+-----+
-|  1 | Анна  |  18 |
-|  2 | Борис |  18 |
-+----+-------+-----+
-OK  SELECT  ·  строк: 2  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-
-minidb> .tables
-Таблицы (1):
-  users  ·  колонок 3  ·  строк 2
-
-minidb> .quit
-```
-
-Данные лежат в `data\demo.mdb` и остаются на месте после повторного запуска.
-Команды REPL: `.help`, `.history`, `.read <файл>`, `.tables`, `.schema [таблица]`,
-`.quit` / `.exit`. `Ctrl+C` очищает текущий ввод и не завершает программу.
-
-### Скрипт этапа 3: создать, вставить, прочитать
-
-```bat
-del data\stage3.mdb
-build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_demo.sql
-```
-
-```
-OK  CREATE TABLE users  ·  колонок 4  ·  таблица добавлена в каталог  ·  0.003 c
-OK  INSERT users  ·  строк вставлено 3  ·  0.001 c
-OK  INSERT users  ·  строк вставлено 1  ·  0.000 c
-+----+-------+-----+--------+
-| id | name  | age | active |
-+----+-------+-----+--------+
-|  1 | Анна  |  30 | TRUE   |
-|  2 | Борис |  41 | TRUE   |
-|  3 | Вера  |  25 | TRUE   |
-|  4 | Глеб  |  18 | TRUE   |
-+----+-------+-----+--------+
-OK  SELECT  ·  строк: 4  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-...
-OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-```
-
-Повторный запуск на том же файле читает те же строки:
-
-```bat
-build-mingw\minidb.exe --no-color data\stage3.mdb -f tests\sql\stage3_reopen.sql
-```
-
-### Скрипт этапа 4: WHERE, ORDER BY, UPDATE, DELETE
-
-```bat
-del data\stage4.mdb
-build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_demo.sql
-```
-
-```
-OK  CREATE TABLE employees  ·  колонок 5  ·  таблица добавлена в каталог  ·  0.002 c
-OK  INSERT employees  ·  строк вставлено 5  ·  0.000 c
-+-------+--------+
-| name  | salary |
-+-------+--------+
-| Анна  | 120000 |
-| Вера  | 150000 |
-| Дарья | 110000 |
-+-------+--------+
-OK  SELECT  ·  строк: 3  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-...
-OK  SELECT  ·  1 строка  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-```
-
-Повторный запуск на том же файле читает изменённые данные:
-
-```bat
-build-mingw\minidb.exe --no-color data\stage4.mdb -f tests\sql\stage4_reopen.sql
-```
-
-Сессия со статистикой:
-
-```bat
-build-mingw\minidb.exe --no-color data\stage4.mdb < tests\sql\stage4_repl_input.txt
-```
-
-`.stats` печатает число страниц, размер пула, hit rate и время последнего запроса.
-
-### Скрипт этапа 5: индексы и IndexScan
-
-```bat
-del data\stage5.mdb
-build-mingw\minidb.exe --no-color data\stage5.mdb -f tests\sql\stage5_demo.sql
-```
-
-```
-OK  CREATE TABLE orders  ·  колонок 3  ·  таблица добавлена в каталог  ·  0.003 c
-OK  INSERT orders  ·  строк вставлено 5  ·  0.001 c
-...
-OK  CREATE INDEX idx_orders_customer  ·  колонка customer  ·  обычный  ·  0.001 c
-...
-OK  DROP INDEX idx_orders_amount  ·  таблица orders  ·  0.001 c
-```
-
-Индекс `PRIMARY KEY` создаётся автоматически, а `CREATE [UNIQUE] INDEX` добавляет
-индекс по нужной колонке; поиск использует индекс, пока тот существует.
-Проверка уникальности демонстрируется отдельным скриптом с ожидаемой ошибкой:
-
-```bat
-del data\stage5_unique.mdb
-build-mingw\minidb.exe --no-color data\stage5_unique.mdb -f tests\sql\stage5_unique.sql
-```
-
-```
-ОШИБКА E-CONST-03: нарушение уникальности индекса "idx_codes_code": значение 200 уже существует
-```
-
-Список индексов в REPL:
-
-```bat
-build-mingw\minidb.exe --no-color data\stage5.mdb < tests\sql\stage5_repl_input.txt
-```
-
-```
-Индексы (3):
-  idx_orders_id  ·  orders  ·  id  ·  UNIQUE
-  idx_orders_customer  ·  orders  ·  customer
-  idx_orders_amount  ·  orders  ·  amount  ·  UNIQUE
-```
-
-### Скрипт этапа 6: агрегаты и JOIN
-
-```bat
-del data\stage6.mdb
-build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_demo.sql
-```
-
-```
-+--------+--------+
-| e.name | d.name |
-+--------+--------+
-| Анна   | IT     |
-| Борис  | IT     |
-| Вера   | Sales  |
-| Глеб   | Sales  |
-+--------+--------+
-OK  SELECT  ·  строк: 4  ·  HashJoin  ·  страниц: 2  ·  0.000 c
-...
-+----------+-------------+-------------+-------------+-------------+
-| COUNT(*) | SUM(salary) | AVG(salary) | MIN(salary) | MAX(salary) |
-+----------+-------------+-------------+-------------+-------------+
-|        5 |         750 |       187.5 |         100 |         300 |
-+----------+-------------+-------------+-------------+-------------+
-OK  SELECT  ·  строк: 1  ·  SeqScan  ·  страниц: 1  ·  0.000 c
-```
-
-`LEFT JOIN` дополняет отсутствующие строки `NULL`, `GROUP BY`/`HAVING`
-считают агрегаты по группам, а `ORDER BY total DESC` сортирует по алиасу
-агрегата. Проверка после перезапуска:
-
-```bat
-build-mingw\minidb.exe --no-color data\stage6.mdb -f tests\sql\stage6_reopen.sql
-```
-
-Статистика в REPL:
-
-```bat
-build-mingw\minidb.exe --no-color data\stage6.mdb < tests\sql\stage6_repl_input.txt
-```
-
-### Одна команда или скрипт
-
-```bat
-build-mingw\minidb.exe --no-color -c "SELECT 1+2*3;" data\demo.mdb
-```
-
-```
-+------+
-| expr |
-+------+
-|    7 |
-+------+
-OK  SELECT  ·  1 строка  ·  без FROM  ·  0.000 c
-```
-
-Пример ошибки с позицией:
-
-```
-ОШИБКА E-PARSE-01: строка 1, позиция 14: ожидалось имя таблицы после FROM, получено ';'
-  SELECT * FROM;
-               ^
-```
-
-## Веб-интерфейс
-
-Для удобного тестирования и демонстрации у MiniDB есть встроенный
-веб-сервер: он отдаёт страницу из папки `web/` и JSON-API поверх того же
-движка, что и консоль.
+MiniDB работает как встроенный веб-сервер: `minidb.exe` открывает файл БД и
+поднимает интерфейс на `127.0.0.1`.
 
 ```bat
 scripts\serve.bat
 ```
 
-Затем откройте `http://127.0.0.1:8080`. Порт и файл БД можно задать:
+Скрипт использует `data\web.mdb`, создаёт файл при необходимости и печатает адрес.
+Порт и файл БД можно задать:
 
 ```bat
 scripts\serve.bat 9000 data\shop.mdb
 ```
 
-Прямой запуск (без скрипта):
+Прямой запуск:
 
 ```bat
-build-mingw\minidb.exe --serve --port 8080 --create data\web.mdb
+build-mingw\minidb.exe data\shop.mdb --port 8080
+build-mingw\minidb.exe data\new.mdb --create
 ```
 
-Остановка — `Ctrl+C` в том же окне. Сервер слушает только `127.0.0.1`
-и обрабатывает запросы по одному.
+Флаги:
+
+| Флаг | Назначение |
+|------|------------|
+| `-h`, `--help` | показать справку |
+| `--create` | создать новый файл БД |
+| `--buffer-pool-size <МБ>` | размер буферного кэша (по умолчанию 64) |
+| `--port <номер>` | порт веб-интерфейса (по умолчанию 8080) |
+
+Остановка — `Ctrl+C` в том же окне.
+
+## Веб-интерфейс
+
+Сервер слушает только `127.0.0.1` и обрабатывает запросы по одному (однопоточно).
+Откройте в браузере `http://127.0.0.1:8080` — там редактор SQL, список таблиц и
+результаты запросов.
+
+JSON-API:
+
+| Метод и путь | Назначение |
+|--------------|------------|
+| `GET /` | страница интерфейса из `web/` |
+| `GET /api/tables` | список таблиц, колонок и индексов |
+| `POST /api/query` | выполнить SQL: тело `{"sql": "..."}` |
+| `POST /api/reset` | пересоздать файл БД |
+
+`POST /api/query` понимает несколько инструкций за раз и возвращает результат
+пакетом.
 
 ## Тесты
 
@@ -336,9 +141,6 @@ ctest --test-dir build-mingw --output-on-failure
 build-mingw\minidb_tests.exe --filter=value
 build-mingw\minidb_tests.exe --filter=storage
 build-mingw\minidb_tests.exe --filter=database
-build-mingw\minidb_tests.exe --filter=database_stage4
-build-mingw\minidb_tests.exe --filter=database_stage5
-build-mingw\minidb_tests.exe --filter=database_stage6
 build-mingw\minidb_tests.exe --filter=bplus_tree
 build-mingw\minidb_tests.exe --filter=expression_evaluator
 build-mingw\minidb_tests.exe --list
@@ -354,11 +156,10 @@ build-mingw\minidb_tests.exe --filter=storage_stress
 ## Структура проекта
 
 ```
-include/minidb/   заголовки (common, sql, exec, catalog, storage, index, server, cli)
-src/              реализация тех же подсистем + cli/ и main.cpp
+include/minidb/   заголовки (common, sql, exec, catalog, storage, index, server)
+src/              реализация тех же подсистем + main.cpp
 tests/            framework.hpp, unit/, sql/
 web/              статика встроенного веб-интерфейса
-docs/             грамматика SQL, формат хранения, защита, демо
 scripts/          build.bat, test.bat, serve.bat
 data/             файлы БД (не попадают в git)
 ```
@@ -377,6 +178,5 @@ data/             файлы БД (не попадают в git)
 | Код | Значение |
 |-----|----------|
 | 0 | успех |
-| 1 | ошибка SQL |
 | 2 | ошибка файла/БД |
 | 3 | ошибка аргументов командной строки |

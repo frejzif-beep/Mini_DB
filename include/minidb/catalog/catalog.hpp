@@ -98,4 +98,4 @@ private:
     std::vector<TableInfo> tables_;
 };
 
-}  // namespace minidb
+}

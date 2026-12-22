@@ -224,7 +224,7 @@ private:
     StatusCode code_ = StatusCode::Ok;
     std::string message_;
 };
-
+// перегрузки оператора
 /// Статусы равны, если совпадают код и текст.
 [[nodiscard]] bool operator==(const Status& lhs, const Status& rhs) noexcept;
 
@@ -234,4 +234,4 @@ private:
 /// Печать статуса в поток.
 std::ostream& operator<<(std::ostream& os, const Status& status);
 
-}  // namespace minidb
+}

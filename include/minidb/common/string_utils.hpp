@@ -44,18 +44,16 @@ inline bool iequals(std::string_view lhs, std::string_view rhs) noexcept {
 inline std::string trim_copy(std::string_view text) {
     std::size_t begin = 0;
     std::size_t end = text.size();
-    while (begin < end && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' ||
-                           text[begin] == '\n')) {
+    while (begin < end && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' || text[begin] == '\n')) {
         ++begin;
     }
-    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
-                           text[end - 1] == '\r' || text[end - 1] == '\n')) {
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n')) {
         --end;
     }
     return std::string{text.substr(begin, end - begin)};
 }
 
-/// Количество видимых символов UTF-8 (байты-продолжения не считаются).
+/// Количество видимых символов UTF-8.
 inline std::size_t utf8_length(std::string_view text) noexcept {
     std::size_t count = 0;
     for (const char c : text) {
@@ -66,4 +64,4 @@ inline std::size_t utf8_length(std::string_view text) noexcept {
     return count;
 }
 
-}  // namespace minidb
+}

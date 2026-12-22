@@ -124,5 +124,4 @@ private:
     std::size_t index_ = 0;
     Status lex_status_;
 };
-
-}  // namespace minidb::sql
+}

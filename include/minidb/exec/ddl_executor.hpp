@@ -24,4 +24,4 @@ struct DdlResult {
 [[nodiscard]] Result<DdlResult> execute_ddl(Catalog& catalog,
                                             const sql::Statement& statement);
 
-}  // namespace minidb::exec
+}

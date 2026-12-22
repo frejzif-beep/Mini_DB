@@ -26,4 +26,4 @@ if not exist "%DB%" set CREATE=--create
 echo Веб-интерфейс MiniDB: http://127.0.0.1:%PORT%
 echo Остановка: Ctrl+C
 echo.
-build-mingw\minidb.exe --serve --port %PORT% %CREATE% %DB%
+build-mingw\minidb.exe --port %PORT% %CREATE% %DB%

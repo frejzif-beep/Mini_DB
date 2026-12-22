@@ -31,19 +31,14 @@ public:
     /// Создать NULL.
     Value() noexcept = default;
 
-    /// Значение NULL.
     [[nodiscard]] static Value null() noexcept { return Value{}; }
 
-    /// Значение типа INT.
     [[nodiscard]] static Value make_int(std::int32_t value);
 
-    /// Значение типа BIGINT.
     [[nodiscard]] static Value make_bigint(std::int64_t value);
 
-    /// Значение типа DOUBLE.
     [[nodiscard]] static Value make_double(double value);
 
-    /// Значение типа BOOL.
     [[nodiscard]] static Value make_bool(bool value);
 
     /// Строковое значение из готовой строки (перемещает её внутрь).
@@ -121,4 +116,4 @@ std::ostream& operator<<(std::ostream& os, const Value& value);
 /// Неравенство значений по SQL-правилам.
 [[nodiscard]] bool operator!=(const Value& lhs, const Value& rhs) noexcept;
 
-}  // namespace minidb
+}

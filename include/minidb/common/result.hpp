@@ -99,4 +99,4 @@ private:
     Status status_;
 };
 
-}  // namespace minidb
+}

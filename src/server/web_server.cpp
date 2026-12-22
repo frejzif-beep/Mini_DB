@@ -13,7 +13,6 @@
 #include "minidb/exec/query_result.hpp"
 #include "minidb/sql/ast.hpp"
 #include "minidb/sql/parser.hpp"
-#include "minidb/version.hpp"
 
 #include <array>
 #include <chrono>
@@ -604,7 +603,7 @@ int WebServer::run() {
         return 2;
     }
 
-    std::cout << "MiniDB " << version_string() << " · веб-интерфейс\n"
+    std::cout << "MiniDB · веб-интерфейс\n"
               << "  адрес: http://127.0.0.1:" << options_.port << "\n"
               << "  база:  " << database_->path() << "\n"
               << "  Ctrl+C — остановить сервер\n"

@@ -71,4 +71,4 @@ using AggregateValues = std::unordered_map<const sql::Expr*, Value>;
 /// Проверка строки на SQL-шаблон `%` и `_` (с учётом UTF-8).
 [[nodiscard]] bool like_match(std::string_view text, std::string_view pattern);
 
-}  // namespace minidb::exec
+}

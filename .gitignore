@@ -76,3 +76,10 @@ core.*
 Thumbs.db
 desktop.ini
 .DS_Store
+
+
+
+docs/
+
+CHANGELOG.md
+MODULES.md

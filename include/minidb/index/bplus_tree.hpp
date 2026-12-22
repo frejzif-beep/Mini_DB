@@ -61,4 +61,4 @@ private:
     bool unique_ = false;
 };
 
-}  // namespace minidb
+}

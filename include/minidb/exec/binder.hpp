@@ -17,16 +17,13 @@ namespace minidb::exec {
 class Binder {
 public:
     /// Проверить выражение и вернуть его тип (Invalid для NULL/неизвестного).
-    [[nodiscard]] static Result<TypeId> infer_type(const sql::Expr& expression,
-                                                   const RowContext& context);
+    [[nodiscard]] static Result<TypeId> infer_type(const sql::Expr& expression, const RowContext& context);
 
     /// Проверить выражение; при ошибке вернуть Status.
-    [[nodiscard]] static Status bind_expression(const sql::Expr& expression,
-                                                const RowContext& context);
+    [[nodiscard]] static Status bind_expression(const sql::Expr& expression, const RowContext& context);
 
     /// Проверить WHERE (nullptr допустим).
-    [[nodiscard]] static Status bind_where(const sql::Expr* expression,
-                                           const RowContext& context);
+    [[nodiscard]] static Status bind_where(const sql::Expr* expression, const RowContext& context);
 };
 
-}  // namespace minidb::exec
+}

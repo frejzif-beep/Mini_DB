@@ -57,4 +57,4 @@ private:
     std::vector<Column> columns_;
 };
 
-}  // namespace minidb
+}

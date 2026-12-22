@@ -30,9 +30,7 @@ public:
     /// Открыть существующую БД или создать новую.
     ///
     /// `buffer_pool_bytes` — желаемый размер кэша; 0 означает 64 МБ.
-    [[nodiscard]] static Result<std::unique_ptr<Database>> open(const std::string& path,
-                                                                bool create_new,
-                                                                std::size_t buffer_pool_bytes);
+    [[nodiscard]] static Result<std::unique_ptr<Database>> open(const std::string& path, bool create_new, std::size_t buffer_pool_bytes);
 
     /// Сохранить каталог, сбросить страницы и закрыть файл.
     ~Database();
@@ -140,4 +138,4 @@ private:
     std::string last_plan_;
 };
 
-}  // namespace minidb
+}
